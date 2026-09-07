@@ -1,0 +1,29 @@
+# Backend (Django)
+Backend/venv/
+Backend/__pycache__/
+Backend/**/__pycache__/
+Backend/**/*.pyc
+Backend/.env
+Backend/db.sqlite3
+Backend/staticfiles/
+Backend/media/
+
+# Frontend (Vite/React)
+Frontend/node_modules/
+Frontend/dist/
+Frontend/dist-ssr/
+Frontend/*.local
+Frontend/.env
+Frontend/.env.local
+
+# Claude Code local artifacts
+.claude/
+
+# Editor/OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+
+# Logs
+*.log
