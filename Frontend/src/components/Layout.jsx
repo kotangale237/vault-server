@@ -1,7 +1,8 @@
-import { AppShell, Group, NavLink, Text, Button } from '@mantine/core';
+import { AppShell, Box, Button, Group, NavLink, Text } from '@mantine/core';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 
 import { logout } from '../api/auth';
+import logo from '../assets/iiitdmj_logo.png';
 
 const NAV_ITEMS = [
   { path: '/tracked-tables', label: 'Tracked Tables' },
@@ -9,6 +10,11 @@ const NAV_ITEMS = [
   { path: '/diff-review', label: 'Diff Review' },
   { path: '/audit-log', label: 'Audit Log' },
 ];
+
+const today = () =>
+  new Date()
+    .toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+    .toUpperCase();
 
 export default function Layout() {
   const location = useLocation();
@@ -20,11 +26,26 @@ export default function Layout() {
   };
 
   return (
-    <AppShell navbar={{ width: 220, breakpoint: 'sm' }} header={{ height: 56 }} padding="md">
+    <AppShell navbar={{ width: 220, breakpoint: 'sm' }} header={{ height: 66 }} padding="md">
       <AppShell.Header>
-        <Group h="100%" px="md" justify="space-between">
-          <Text fw={700}>Vault Server</Text>
-          <Button variant="subtle" size="xs" onClick={handleLogout}>Sign out</Button>
+        <Group h="100%" px="md" justify="space-between" wrap="nowrap">
+          <Group gap="sm" wrap="nowrap">
+            <Box component="img" src={logo} alt="PDPM IIITDM Jabalpur" h={40} />
+            <Box style={{ borderLeft: '3px solid #15abff', paddingLeft: 12 }}>
+              <Text fw={900} size="sm" lts={1} c="#0b1220">
+                PDPM IIITDM <span style={{ color: '#15abff' }}>JABALPUR</span>
+              </Text>
+              <Text size="xs" c="dimmed" fw={800} style={{ fontFamily: 'monospace', letterSpacing: 2 }}>
+                VAULT SERVER
+              </Text>
+            </Box>
+          </Group>
+          <Group gap="sm" wrap="nowrap">
+            <Text size="xs" c="dimmed" fw={800} style={{ fontFamily: 'monospace' }}>
+              {today()}
+            </Text>
+            <Button variant="light" color="red" size="xs" onClick={handleLogout}>Sign out</Button>
+          </Group>
         </Group>
       </AppShell.Header>
       <AppShell.Navbar p="md">
