@@ -66,6 +66,15 @@ USE_TZ = True
 
 STATIC_URL = 'static/'
 
+MEDIA_URL = '/media/'
+MEDIA_ROOT = BASE_DIR / 'media'
+
+# Fusion dump uploads run into the hundreds of MB; Django streams anything
+# past FILE_UPLOAD_MAX_MEMORY_SIZE straight to a temp file regardless, but
+# raise DATA_UPLOAD_MAX_MEMORY_SIZE (which would otherwise reject the request
+# outright) to allow it.
+DATA_UPLOAD_MAX_MEMORY_SIZE = None
+
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 REST_FRAMEWORK = {
@@ -75,4 +84,23 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
     ],
+}
+
+# Without this, exceptions logged via logging.getLogger(__name__).exception(...)
+# in vault_review (e.g. a failed staging-database cleanup) have no handler and
+# vanish silently instead of reaching the console -- Django's own default
+# logging config only wires up its own loggers (django, django.server, ...).
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'handlers': {
+        'console': {'class': 'logging.StreamHandler'},
+    },
+    'loggers': {
+        'vault_review': {
+            'handlers': ['console'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+    },
 }

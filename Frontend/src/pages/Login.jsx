@@ -17,7 +17,7 @@ export default function Login() {
     setLoading(true);
     try {
       await login(username, password);
-      navigate('/tracked-tables');
+      navigate('/categorize-tables');
     } catch (err) {
       setError('Invalid username or password.');
     } finally {

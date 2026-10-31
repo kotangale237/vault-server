@@ -1,0 +1,502 @@
+"""Dump upload -> staging restore -> diff engine -> baseline apply.
+
+The Vault never defines Django models for Fusion's tables (which tables
+matter is config data, see TrackedTable), so everything here talks to
+Postgres directly via psycopg2 instead of the ORM.
+"""
+import json
+import logging
+import os
+import subprocess
+import threading
+import time
+from contextlib import contextmanager
+
+import psycopg2
+import psycopg2.extras
+from django.conf import settings
+from django.db import close_old_connections
+from django.utils import timezone
+from psycopg2 import sql
+
+from .models import DiffRecord, SyncBatch, TrackedTable
+
+logger = logging.getLogger(__name__)
+
+
+def _db_creds():
+    cfg = settings.DATABASES['default']
+    return {'user': cfg['USER'], 'password': cfg['PASSWORD'], 'host': cfg['HOST'], 'port': cfg['PORT']}
+
+
+def _baseline_db_name():
+    return settings.DATABASES['baseline']['NAME']
+
+
+def _staging_db_name(batch_id):
+    return f'vault_staging_{batch_id}'
+
+
+@contextmanager
+def _connection(dbname):
+    conn = psycopg2.connect(dbname=dbname, **_db_creds())
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+@contextmanager
+def baseline_connection():
+    """One reusable connection to the baseline, for callers that would
+    otherwise open-and-close a connection per table/row in a loop."""
+    conn = psycopg2.connect(dbname=_baseline_db_name(), **_db_creds())
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+@contextmanager
+def _maintenance_connection():
+    """Connect to the `postgres` maintenance DB -- CREATE/DROP DATABASE can't run inside a transaction."""
+    conn = psycopg2.connect(dbname='postgres', **_db_creds())
+    conn.autocommit = True
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def _run(args, input_text=None):
+    creds = _db_creds()
+    env = {**os.environ, 'PGPASSWORD': creds['password']}
+    result = subprocess.run(args, env=env, input=input_text, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f'{args[0]} failed (exit {result.returncode}): {result.stderr[-4000:]}')
+    return result.stdout
+
+
+def create_staging_database(db_name):
+    with _maintenance_connection() as conn, conn.cursor() as cur:
+        cur.execute(sql.SQL('CREATE DATABASE {}').format(sql.Identifier(db_name)))
+
+
+def drop_database(db_name, attempts=3):
+    for attempt in range(1, attempts + 1):
+        try:
+            with _maintenance_connection() as conn, conn.cursor() as cur:
+                # Refuse-to-drop-while-connected guard: terminate any lingering backends first.
+                cur.execute(
+                    'SELECT pg_terminate_backend(pid) FROM pg_stat_activity '
+                    'WHERE datname = %s AND pid <> pg_backend_pid()',
+                    (db_name,),
+                )
+                cur.execute(sql.SQL('DROP DATABASE IF EXISTS {}').format(sql.Identifier(db_name)))
+            return
+        except psycopg2.errors.ObjectInUse:
+            # pg_terminate_backend() signals termination but doesn't wait for
+            # it to complete, so a DROP immediately after can still lose the
+            # race against the connection actually closing.
+            if attempt == attempts:
+                raise
+            time.sleep(1)
+
+
+def restore_dump(db_name, dump_file_path):
+    creds = _db_creds()
+    _run([
+        'psql', '-h', creds['host'], '-p', str(creds['port']), '-U', creds['user'],
+        '-d', db_name, '-v', 'ON_ERROR_STOP=0', '-f', str(dump_file_path),
+    ])
+
+
+def baseline_is_empty():
+    with _connection(_baseline_db_name()) as conn, conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'")
+        return cur.fetchone()[0] == 0
+
+
+def _table_exists(conn, table_name):
+    with conn.cursor() as cur:
+        cur.execute('SELECT to_regclass(%s) IS NOT NULL', (table_name,))
+        return cur.fetchone()[0]
+
+
+def _table_columns(conn, table_name):
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = %s ORDER BY ordinal_position",
+            (table_name,),
+        )
+        return [row[0] for row in cur.fetchall()]
+
+
+def _detect_unique_key(conn, table_name):
+    """A real UNIQUE constraint already defined on this table in Postgres
+    (not the primary key) -- an authoritative natural key straight from
+    Fusion's own schema, needing no guesswork. Picks the smallest such
+    constraint if more than one exists; returns None if there isn't one."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT c.conkey, c.oid
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE c.contype = 'u' AND n.nspname = 'public' AND t.relname = %s
+            """,
+            (table_name,),
+        )
+        rows = cur.fetchall()
+        if not rows:
+            return None
+        conkey, oid = min(rows, key=lambda r: len(r[0]))
+        cur.execute(
+            "SELECT attname FROM pg_attribute WHERE attrelid = "
+            "(SELECT conrelid FROM pg_constraint WHERE oid = %s) AND attnum = ANY(%s) "
+            "ORDER BY array_position(%s, attnum)",
+            (oid, conkey, conkey),
+        )
+        return [row[0] for row in cur.fetchall()]
+
+
+def discover_tables():
+    """Tables in the baseline, with row counts and an auto-detected natural
+    key -- all over a single connection instead of one per table, since this
+    runs across every table in the database (hundreds, typically)."""
+    with _connection(_baseline_db_name()) as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = 'public' ORDER BY table_name"
+        )
+        table_names = [row[0] for row in cur.fetchall()]
+
+        results = []
+        for name in table_names:
+            cur.execute(sql.SQL('SELECT count(*) FROM {}').format(sql.Identifier(name)))
+            row_count = cur.fetchone()[0]
+            key = _detect_unique_key(conn, name)
+            results.append({'table_name': name, 'row_count': row_count, 'natural_key_columns': key or []})
+        return results
+
+
+def drop_all_foreign_keys(conn):
+    """Baseline is a reference/comparison archive, not a live transactional
+    system -- it shouldn't enforce cross-table referential integrity, and
+    doing so actively breaks independent dual-control review: a child row
+    (e.g. a student record) can legitimately get approved before its parent
+    row (e.g. the linked user account) has been, since each tracked table's
+    pending changes are reviewed on its own. Idempotent -- fine to call
+    repeatedly, a no-op once there's nothing left to drop."""
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT t.relname, c.conname
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE c.contype = 'f' AND n.nspname = 'public'
+        """)
+        constraints = cur.fetchall()
+    with conn.cursor() as cur:
+        for table, name in constraints:
+            cur.execute(sql.SQL('ALTER TABLE {} DROP CONSTRAINT {}').format(
+                sql.Identifier(table), sql.Identifier(name),
+            ))
+    conn.commit()
+
+
+def _ensure_baseline_table(baseline_conn, table_name, staging_db_name):
+    """Clone just the schema (no data) for a tracked table from staging into
+    baseline the first time it's seen -- the baseline starts out empty, with
+    no schema of its own for any Fusion table."""
+    if _table_exists(baseline_conn, table_name):
+        return
+    creds = _db_creds()
+    schema_sql = _run([
+        'pg_dump', '-h', creds['host'], '-p', str(creds['port']), '-U', creds['user'],
+        '-d', staging_db_name, '--schema-only', '--no-owner', '--no-privileges', '-t', table_name,
+    ])
+    _run([
+        'psql', '-h', creds['host'], '-p', str(creds['port']), '-U', creds['user'], '-d', _baseline_db_name(),
+    ], input_text=schema_sql)
+    drop_all_foreign_keys(baseline_conn)
+
+
+def _bytes_to_hex(value):
+    # psycopg2 returns bytea columns as memoryview, which is neither
+    # hashable nor JSON-serializable -- Django's JSONField encoder can't
+    # store it as-is ("Object of type memoryview is not JSON serializable").
+    # Converting to hex still compares correctly (identical bytes -> identical
+    # hex string) without needing a special case anywhere else.
+    if isinstance(value, memoryview):
+        return value.tobytes().hex()
+    if isinstance(value, bytes):
+        return value.hex()
+    return value
+
+
+def _fetch_rows(conn, table_name):
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(sql.SQL('SELECT * FROM {}').format(sql.Identifier(table_name)))
+        return [{k: _bytes_to_hex(v) for k, v in row.items()} for row in cur.fetchall()]
+
+
+def _hashable(value):
+    # psycopg2 returns json/jsonb columns as native dicts/lists, which can't
+    # sit inside a tuple used as a dict key (this bit a whole-row-identity
+    # table with a jsonb column in production -- "unhashable type: 'dict'").
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, sort_keys=True, default=str)
+    return value
+
+
+def _row_key(row, key_columns):
+    return tuple(_hashable(row.get(col)) for col in key_columns)
+
+
+def _without_ignored(row, ignored_columns):
+    return {k: v for k, v in row.items() if k not in ignored_columns}
+
+
+def _rows_equal(row_a, row_b, ignored_columns):
+    """Compare two rows treating a column that's simply absent (baseline's
+    schema hasn't caught up with a column Fusion added later) the same as
+    one present with a null value -- both mean "no data here." Without
+    this, a schema-only difference would flag every single row of a table
+    as a conflict, forever, even when nothing meaningful actually changed."""
+    a = _without_ignored(row_a, ignored_columns)
+    b = _without_ignored(row_b, ignored_columns)
+    return all(a.get(k) == b.get(k) for k in set(a) | set(b))
+
+
+def _ensure_columns_exist(conn, table_name, columns):
+    """Add any columns a row needs that baseline's table doesn't have yet --
+    schema was cloned once, on first sight (see _ensure_baseline_table), but
+    Fusion's live schema can grow columns afterward. Without this, inserting
+    or updating a row with a newer column fails outright at the SQL level
+    (not just a display/comparison quirk like _rows_equal handles) --
+    "column ... does not exist". Added as TEXT since baseline only needs to
+    store/compare/display values, not enforce a particular type."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = %s", (table_name,),
+        )
+        existing = {row[0] for row in cur.fetchall()}
+    missing = [c for c in columns if c not in existing]
+    if not missing:
+        return
+    with conn.cursor() as cur:
+        for col in missing:
+            cur.execute(sql.SQL('ALTER TABLE {} ADD COLUMN {} TEXT').format(
+                sql.Identifier(table_name), sql.Identifier(col),
+            ))
+    conn.commit()
+
+
+def _insert_baseline_row(conn, table_name, row):
+    columns = list(row.keys())
+    _ensure_columns_exist(conn, table_name, columns)
+    query = sql.SQL('INSERT INTO {} ({}) VALUES ({})').format(
+        sql.Identifier(table_name),
+        sql.SQL(', ').join(map(sql.Identifier, columns)),
+        sql.SQL(', ').join([sql.Placeholder()] * len(columns)),
+    )
+    with conn.cursor() as cur:
+        cur.execute(query, [row[c] for c in columns])
+    conn.commit()
+
+
+def _update_baseline_row(conn, table_name, key_columns, key_values, new_row):
+    set_columns = list(new_row.keys())
+    _ensure_columns_exist(conn, table_name, set_columns)
+    set_clause = sql.SQL(', ').join(sql.SQL('{} = %s').format(sql.Identifier(c)) for c in set_columns)
+    where_clause = sql.SQL(' AND ').join(sql.SQL('{} = %s').format(sql.Identifier(c)) for c in key_columns)
+    query = sql.SQL('UPDATE {} SET {} WHERE {}').format(sql.Identifier(table_name), set_clause, where_clause)
+    with conn.cursor() as cur:
+        cur.execute(query, [new_row[c] for c in set_columns] + list(key_values))
+    conn.commit()
+
+
+def _delete_baseline_row(conn, table_name, key_columns, key_values):
+    where_clause = sql.SQL(' AND ').join(sql.SQL('{} = %s').format(sql.Identifier(c)) for c in key_columns)
+    query = sql.SQL('DELETE FROM {} WHERE {}').format(sql.Identifier(table_name), where_clause)
+    with conn.cursor() as cur:
+        cur.execute(query, list(key_values))
+    conn.commit()
+
+
+def _diff_table(batch, tracked_table, staging_conn, baseline_conn, staging_db_name):
+    table_name = tracked_table.table_name
+    if not _table_exists(staging_conn, table_name):
+        # This particular dump doesn't include a table the Vault otherwise
+        # tracks (a partial export, a table renamed/dropped upstream, ...).
+        # One missing table shouldn't take the whole batch down -- skip it,
+        # the rest of the tracked tables still get diffed normally.
+        logger.info('Batch %s: %s not present in this upload, skipping', batch.id, table_name)
+        return
+
+    _ensure_baseline_table(baseline_conn, table_name, staging_db_name)
+    ignored_cols = tracked_table.ignored_columns
+
+    key_cols = tracked_table.natural_key_columns
+    if not key_cols:
+        # No configured key -- fall back to whole-row identity (every
+        # non-ignored column together) so the table is still diffable
+        # rather than silently skipped. Less precise: changing even one
+        # field makes a row look like a delete+insert instead of a clean
+        # conflict, since the "key" itself no longer matches.
+        key_cols = [c for c in _table_columns(staging_conn, table_name) if c not in ignored_cols]
+    staging_by_key = {_row_key(r, key_cols): r for r in _fetch_rows(staging_conn, table_name)}
+    baseline_by_key = {_row_key(r, key_cols): r for r in _fetch_rows(baseline_conn, table_name)}
+
+    for key, row in staging_by_key.items():
+        natural_key = dict(zip(key_cols, key))
+        baseline_row = baseline_by_key.get(key)
+        if baseline_row is None:
+            # New rows wait for a manual accept/reject like everything else --
+            # including on the very first sync, where every row is "new"
+            # against an empty baseline. See apply_resolution() for where an
+            # accepted new row actually gets inserted.
+            DiffRecord.objects.create(
+                batch=batch, tracked_table=tracked_table, tier_at_diff_time=tracked_table.tier.name,
+                natural_key=natural_key, change_type=DiffRecord.CHANGE_NEW, new_value=row,
+                status=DiffRecord.STATUS_PENDING,
+            )
+        elif not _rows_equal(row, baseline_row, ignored_cols):
+            DiffRecord.objects.create(
+                batch=batch, tracked_table=tracked_table, tier_at_diff_time=tracked_table.tier.name,
+                natural_key=natural_key, change_type=DiffRecord.CHANGE_CONFLICT,
+                old_value=baseline_row, new_value=row, status=DiffRecord.STATUS_PENDING,
+            )
+
+    for key, row in baseline_by_key.items():
+        if key not in staging_by_key:
+            DiffRecord.objects.create(
+                batch=batch, tracked_table=tracked_table, tier_at_diff_time=tracked_table.tier.name,
+                natural_key=dict(zip(key_cols, key)), change_type=DiffRecord.CHANGE_MISSING,
+                old_value=row, status=DiffRecord.STATUS_PENDING,
+            )
+
+
+def apply_resolution(diff_record, conn=None):
+    """Write a reviewer's decision through to the baseline. Only a new row
+    being accepted, a conflict being accepted, and a missing row being
+    removed touch the baseline -- rejecting a new/conflicting row or
+    retaining a missing one is a deliberate no-op (nothing needs to change,
+    or the baseline already holds the value being kept).
+
+    Pass an existing connection (see baseline_connection()) when calling
+    this in a loop -- e.g. bulk-approving hundreds of new rows -- instead of
+    opening one per row."""
+    table_name = diff_record.tracked_table.table_name
+    key_columns = diff_record.tracked_table.natural_key_columns
+    ignored_columns = diff_record.tracked_table.ignored_columns
+    key_values = [diff_record.natural_key[c] for c in key_columns]
+
+    owns_connection = conn is None
+    if owns_connection:
+        conn = psycopg2.connect(dbname=_baseline_db_name(), **_db_creds())
+    try:
+        if diff_record.change_type == DiffRecord.CHANGE_NEW and diff_record.status == DiffRecord.STATUS_ACCEPTED:
+            _insert_baseline_row(conn, table_name, _without_ignored(diff_record.new_value, ignored_columns))
+        elif diff_record.change_type == DiffRecord.CHANGE_CONFLICT and diff_record.status == DiffRecord.STATUS_ACCEPTED:
+            new_row = _without_ignored(diff_record.new_value, ignored_columns)
+            _update_baseline_row(conn, table_name, key_columns, key_values, new_row)
+        elif diff_record.change_type == DiffRecord.CHANGE_MISSING and diff_record.status == DiffRecord.STATUS_REMOVED:
+            _delete_baseline_row(conn, table_name, key_columns, key_values)
+    finally:
+        if owns_connection:
+            conn.close()
+
+
+def process_batch(batch_id):
+    close_old_connections()
+    batch = SyncBatch.objects.get(id=batch_id)
+    staging_db = _staging_db_name(batch.id)
+    try:
+        batch.status = SyncBatch.STATUS_STAGING
+        batch.staging_db_name = staging_db
+        batch.save(update_fields=['status', 'staging_db_name'])
+
+        create_staging_database(staging_db)
+        restore_dump(staging_db, batch.dump_file.path)
+
+        batch.status = SyncBatch.STATUS_DIFFING
+        batch.save(update_fields=['status'])
+
+        creds = _db_creds()
+        staging_conn = psycopg2.connect(dbname=staging_db, **creds)
+        baseline_conn = psycopg2.connect(dbname=_baseline_db_name(), **creds)
+        try:
+            for tracked_table in TrackedTable.objects.filter(is_active=True).select_related('tier'):
+                _diff_table(batch, tracked_table, staging_conn, baseline_conn, staging_db)
+        finally:
+            staging_conn.close()
+            baseline_conn.close()
+
+        batch.status = SyncBatch.STATUS_DIFFED
+        batch.save(update_fields=['status'])
+    except Exception as exc:  # noqa: BLE001 -- must never let a background thread die silently
+        logger.exception('Sync batch %s failed', batch.id)
+        batch.status = SyncBatch.STATUS_FAILED
+        batch.error_message = str(exc)[:5000]
+        batch.save(update_fields=['status', 'error_message'])
+    finally:
+        try:
+            drop_database(staging_db)
+        except Exception:
+            logger.exception('Failed to drop staging database %s', staging_db)
+        close_old_connections()
+
+
+def start_batch_processing(batch_id):
+    # A plain background thread is enough for a single-operator internal
+    # tool with infrequent syncs; revisit with a real task queue (Celery,
+    # as Fusion itself uses) if that stops being true.
+    threading.Thread(target=process_batch, args=(batch_id,), daemon=True).start()
+
+
+def seed_baseline(batch_id):
+    """Load a dump straight into the baseline, no staging/diff/review --
+    only for establishing the *first* trusted reference point, when there's
+    nothing yet to compare against. Guarded to refuse running against a
+    baseline that already holds data, since this bypasses every review step
+    the normal upload path has."""
+    close_old_connections()
+    batch = SyncBatch.objects.get(id=batch_id)
+    try:
+        if not baseline_is_empty():
+            raise RuntimeError('Baseline already has data -- use Upload instead of Set Baseline.')
+
+        batch.status = SyncBatch.STATUS_STAGING
+        batch.save(update_fields=['status'])
+
+        restore_dump(_baseline_db_name(), batch.dump_file.path)
+
+        with baseline_connection() as conn:
+            drop_all_foreign_keys(conn)
+
+        batch.status = SyncBatch.STATUS_SEEDED
+        batch.save(update_fields=['status'])
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('Baseline seed for batch %s failed', batch.id)
+        batch.status = SyncBatch.STATUS_FAILED
+        batch.error_message = str(exc)[:5000]
+        batch.save(update_fields=['status', 'error_message'])
+    finally:
+        close_old_connections()
+
+
+def start_baseline_seed(batch_id):
+    threading.Thread(target=seed_baseline, args=(batch_id,), daemon=True).start()

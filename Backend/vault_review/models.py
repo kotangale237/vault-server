@@ -1,5 +1,26 @@
 from django.conf import settings
+from django.core.serializers.json import DjangoJSONEncoder
 from django.db import models
+
+
+class Tier(models.Model):
+    """A reviewer-defined priority bucket (e.g. "Critical", "Routine").
+
+    Deliberately not a fixed enum: the original design doc calls the tier
+    classification "configurable and can evolve as institutional
+    requirements change," so tiers are user-created/renamable data, not
+    hardcoded choices.
+    """
+
+    name = models.CharField(max_length=100, unique=True)
+    order = models.PositiveIntegerField(default=0, help_text='Left-to-right tab position.')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['order', 'id']
+
+    def __str__(self):
+        return self.name
 
 
 class TrackedTable(models.Model):
@@ -11,22 +32,23 @@ class TrackedTable(models.Model):
     meant to be configurable data, not code.
     """
 
-    TIER_CRITICAL = 'critical'
-    TIER_REVIEW_OPTIONAL = 'review_optional'
-    TIER_ROUTINE = 'routine'
-    TIER_CHOICES = [
-        (TIER_CRITICAL, 'Critical'),
-        (TIER_REVIEW_OPTIONAL, 'Review-optional'),
-        (TIER_ROUTINE, 'Routine'),
-    ]
-
     table_name = models.CharField(max_length=255, unique=True)
     display_name = models.CharField(max_length=255, blank=True)
-    tier = models.CharField(max_length=20, choices=TIER_CHOICES, default=TIER_REVIEW_OPTIONAL)
+    tier = models.ForeignKey(Tier, on_delete=models.PROTECT, related_name='tracked_tables')
     natural_key_columns = models.JSONField(
+        default=list, blank=True,
         help_text='Ordered list of column names that uniquely identify a row, '
                    'e.g. ["roll_no", "course_id", "semester", "academic_year"]. '
-                   'Required because Fusion\'s auto-increment ids are not portable.'
+                   'Needed because Fusion\'s auto-increment ids are not portable -- '
+                   'a table discovered from the baseline with no key set yet is skipped '
+                   'by the diff engine until one is configured.'
+    )
+    ignored_columns = models.JSONField(
+        default=list, blank=True,
+        help_text='Columns excluded from both change comparison and baseline inserts -- '
+                   'typically the table\'s own surrogate id column, which is meaningless '
+                   'across systems and would otherwise register as a false conflict on '
+                   'every sync (or collide with the baseline\'s own sequence on insert).'
     )
     is_active = models.BooleanField(default=True)
     notes = models.TextField(blank=True)
@@ -41,10 +63,18 @@ class TrackedTable(models.Model):
 
 
 class SyncBatch(models.Model):
+    TYPE_DIFF = 'diff'
+    TYPE_SEED_BASELINE = 'seed_baseline'
+    TYPE_CHOICES = [
+        (TYPE_DIFF, 'Compare against baseline'),
+        (TYPE_SEED_BASELINE, 'Set as baseline'),
+    ]
+
     STATUS_PENDING = 'pending'
     STATUS_STAGING = 'staging'
     STATUS_DIFFING = 'diffing'
     STATUS_DIFFED = 'diffed'
+    STATUS_SEEDED = 'seeded'
     STATUS_FAILED = 'failed'
     STATUS_APPLIED = 'applied'
     STATUS_CHOICES = [
@@ -52,11 +82,14 @@ class SyncBatch(models.Model):
         (STATUS_STAGING, 'Restoring to staging'),
         (STATUS_DIFFING, 'Diffing'),
         (STATUS_DIFFED, 'Diffed, awaiting review'),
+        (STATUS_SEEDED, 'Baseline seeded'),
         (STATUS_FAILED, 'Failed'),
         (STATUS_APPLIED, 'Applied to baseline'),
     ]
 
+    batch_type = models.CharField(max_length=20, choices=TYPE_CHOICES, default=TYPE_DIFF)
     source_filename = models.CharField(max_length=500)
+    dump_file = models.FileField(upload_to='sync_uploads/')
     uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='sync_batches')
     uploaded_at = models.DateTimeField(auto_now_add=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_PENDING)
@@ -97,11 +130,20 @@ class DiffRecord(models.Model):
 
     batch = models.ForeignKey(SyncBatch, on_delete=models.CASCADE, related_name='diff_records')
     tracked_table = models.ForeignKey(TrackedTable, on_delete=models.PROTECT, related_name='diff_records')
-    tier_at_diff_time = models.CharField(max_length=20, choices=TrackedTable.TIER_CHOICES)
-    natural_key = models.JSONField(help_text='Natural-key column/value pairs identifying this row.')
+    tier_at_diff_time = models.CharField(
+        max_length=100, help_text="Snapshot of the tracked table's tier name at diff time -- "
+                                   "tiers can be renamed/reordered later without rewriting history."
+    )
+    natural_key = models.JSONField(
+        encoder=DjangoJSONEncoder, help_text='Natural-key column/value pairs identifying this row.'
+    )
     change_type = models.CharField(max_length=20, choices=CHANGE_CHOICES)
-    old_value = models.JSONField(null=True, blank=True, help_text='Row snapshot from the Vault baseline, if any.')
-    new_value = models.JSONField(null=True, blank=True, help_text='Row snapshot from the uploaded dump, if any.')
+    old_value = models.JSONField(
+        encoder=DjangoJSONEncoder, null=True, blank=True, help_text='Row snapshot from the Vault baseline, if any.'
+    )
+    new_value = models.JSONField(
+        encoder=DjangoJSONEncoder, null=True, blank=True, help_text='Row snapshot from the uploaded dump, if any.'
+    )
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_PENDING)
     resolved_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='resolved_diffs'
@@ -118,6 +160,32 @@ class DiffRecord(models.Model):
 
     def __str__(self):
         return f'{self.tracked_table.table_name}: {self.change_type} ({self.natural_key})'
+
+
+class DiffRecordDecision(models.Model):
+    """One admin's individual vote on a diff record -- dual control.
+
+    A row never gets applied off a single admin's click; it takes two
+    different admins independently recording the same decision (see
+    apply_resolution() callers in api/views.py, which only touch the
+    baseline once every distinct actor's decision here agrees). Visible
+    by design (not blind): a second reviewer sees the first one's choice
+    before casting their own.
+    """
+
+    diff_record = models.ForeignKey(DiffRecord, on_delete=models.CASCADE, related_name='decisions')
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='diff_decisions')
+    decision = models.CharField(max_length=20, choices=DiffRecord.STATUS_CHOICES)
+    note = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = ('diff_record', 'actor')
+        ordering = ['created_at']
+
+    def __str__(self):
+        return f'{self.actor}: {self.decision} on diff {self.diff_record_id}'
 
 
 class AuditLogEntry(models.Model):

@@ -1,24 +1,56 @@
-import { AppShell, Box, Button, Group, NavLink, Text } from '@mantine/core';
+import { AppShell, Avatar, Badge, Box, Button, Divider, Group, NavLink, Text } from '@mantine/core';
+import { ClipboardText, ListChecks, SignOut, Table, UploadSimple } from '@phosphor-icons/react';
+import { useQuery } from '@tanstack/react-query';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 
-import { logout } from '../api/auth';
+import { logout, useAuth } from '../api/auth';
+import client from '../api/client';
 import logo from '../assets/iiitdmj_logo.png';
 
 const NAV_ITEMS = [
-  { path: '/tracked-tables', label: 'Tracked Tables' },
-  { path: '/sync-batches', label: 'Sync Batches' },
-  { path: '/diff-review', label: 'Diff Review' },
-  { path: '/audit-log', label: 'Audit Log' },
+  { path: '/uploads', label: 'Uploads', icon: UploadSimple },
+  { path: '/review-changes', label: 'Review Changes', icon: ListChecks, badge: true },
+  { path: '/categorize-tables', label: 'Categorize Tables', icon: Table },
+  { path: '/audit-log', label: 'Audit Log', icon: ClipboardText },
 ];
 
-const today = () =>
-  new Date()
-    .toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
-    .toUpperCase();
+function useDiffSummary() {
+  return useQuery({
+    queryKey: ['diff-summary'],
+    queryFn: () => client.get('diff-records/summary/').then((res) => res.data),
+    refetchInterval: 15000,
+  });
+}
+
+const MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEPT', 'OCT', 'NOV', 'DEC'];
+
+const today = () => {
+  const now = new Date();
+  return `${now.getDate()} ${MONTHS[now.getMonth()]} ${now.getFullYear()}`;
+};
+
+// Badges show exact counts up to 999 -- past that the number itself stops
+// being useful at a glance, so it's abbreviated (e.g. "1.2k").
+function formatBadgeCount(n) {
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+}
+
+function ReviewBadge() {
+  const { data } = useDiffSummary();
+  if (!data) return null;
+  if (data.disputed > 0) {
+    return <Badge color="red" size="sm">{formatBadgeCount(data.disputed)}</Badge>;
+  }
+  if (data.pending > 0) {
+    return <Badge color="blue" variant="light" size="sm">{formatBadgeCount(data.pending)}</Badge>;
+  }
+  return null;
+}
 
 export default function Layout() {
   const location = useLocation();
   const navigate = useNavigate();
+  const { username } = useAuth();
 
   const handleLogout = () => {
     logout();
@@ -26,7 +58,7 @@ export default function Layout() {
   };
 
   return (
-    <AppShell navbar={{ width: 220, breakpoint: 'sm' }} header={{ height: 66 }} padding="md">
+    <AppShell navbar={{ width: 240, breakpoint: 'sm' }} header={{ height: 66 }} padding="md">
       <AppShell.Header>
         <Group h="100%" px="md" justify="space-between" wrap="nowrap">
           <Group gap="sm" wrap="nowrap">
@@ -40,25 +72,53 @@ export default function Layout() {
               </Text>
             </Box>
           </Group>
-          <Group gap="sm" wrap="nowrap">
-            <Text size="xs" c="dimmed" fw={800} style={{ fontFamily: 'monospace' }}>
-              {today()}
-            </Text>
-            <Button variant="light" color="red" size="xs" onClick={handleLogout}>Sign out</Button>
-          </Group>
+          <Text size="xs" c="dimmed" fw={800} style={{ fontFamily: 'monospace' }}>
+            {today()}
+          </Text>
         </Group>
       </AppShell.Header>
-      <AppShell.Navbar p="md">
-        {NAV_ITEMS.map((item) => (
-          <NavLink
-            key={item.path}
-            label={item.label}
-            active={location.pathname.startsWith(item.path)}
-            onClick={() => navigate(item.path)}
-          />
-        ))}
+      <AppShell.Navbar p="md" style={{ display: 'flex', flexDirection: 'column' }}>
+        <Box style={{ flex: 1, overflowY: 'auto' }}>
+          {NAV_ITEMS.map((item) => {
+            const isActive = location.pathname.startsWith(item.path);
+            const Icon = item.icon;
+            return (
+              <NavLink
+                key={item.path}
+                label={item.label}
+                leftSection={<Icon size={18} weight={isActive ? 'fill' : 'regular'} />}
+                rightSection={item.badge ? <ReviewBadge /> : null}
+                active={isActive}
+                variant="filled"
+                onClick={() => navigate(item.path)}
+                mb={4}
+                style={{ borderRadius: 6 }}
+              />
+            );
+          })}
+        </Box>
+        <Divider mb="sm" />
+        <Group justify="space-between" wrap="nowrap" gap="xs">
+          <Group gap="xs" wrap="nowrap" style={{ minWidth: 0 }}>
+            <Avatar color="blue" radius="xl" size="sm">
+              {(username ?? '?').slice(0, 2).toUpperCase()}
+            </Avatar>
+            <Text size="sm" fw={600} truncate>{username}</Text>
+          </Group>
+          <Button
+            variant="subtle"
+            color="red"
+            size="xs"
+            px={6}
+            onClick={handleLogout}
+            aria-label="Sign out"
+            title="Sign out"
+          >
+            <SignOut size={16} />
+          </Button>
+        </Group>
       </AppShell.Navbar>
-      <AppShell.Main>
+      <AppShell.Main style={{ height: 'calc(100vh - 66px)', overflow: 'auto' }}>
         <Outlet />
       </AppShell.Main>
     </AppShell>

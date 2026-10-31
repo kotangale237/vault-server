@@ -3,10 +3,10 @@ import { Navigate, Route, Routes } from 'react-router-dom';
 import { useAuth } from './api/auth';
 import Layout from './components/Layout';
 import AuditLog from './pages/AuditLog';
-import DiffReview from './pages/DiffReview';
+import CategorizeTables from './pages/CategorizeTables';
 import Login from './pages/Login';
-import SyncBatches from './pages/SyncBatches';
-import TrackedTables from './pages/TrackedTables';
+import ReviewChanges from './pages/ReviewChanges';
+import Uploads from './pages/Uploads';
 
 function RequireAuth({ children }) {
   const { loading, authenticated } = useAuth();
@@ -26,11 +26,11 @@ export default function App() {
           </RequireAuth>
         )}
       >
-        <Route path="/tracked-tables" element={<TrackedTables />} />
-        <Route path="/sync-batches" element={<SyncBatches />} />
-        <Route path="/diff-review" element={<DiffReview />} />
+        <Route path="/categorize-tables" element={<CategorizeTables />} />
+        <Route path="/uploads" element={<Uploads />} />
+        <Route path="/review-changes" element={<ReviewChanges />} />
         <Route path="/audit-log" element={<AuditLog />} />
-        <Route path="*" element={<Navigate to="/tracked-tables" replace />} />
+        <Route path="*" element={<Navigate to="/categorize-tables" replace />} />
       </Route>
     </Routes>
   );
