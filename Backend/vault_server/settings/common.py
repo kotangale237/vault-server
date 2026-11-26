@@ -83,6 +83,8 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
+        # Fails closed: a view that declares no roles is admin-write / any-role-read.
+        'vault_review.permissions.RolePermission',
     ],
 }
 
@@ -107,4 +109,14 @@ LOGGING = {
             'propagate': False,
         },
     },
+}
+
+# Pre-flight checks on uploads (see vault_review/upload_gate.py). An upload that
+# trips one is held for an admin to confirm or discard before it reaches review.
+UPLOAD_GATE = {
+    'MAX_MISSING_FRACTION': 0.2,   # warn if more than this share of a table's rows newly went missing
+    'MAX_CHANGED_FRACTION': 0.5,   # ... or newly changed / appeared
+    'MIN_ROWS_FOR_RATIOS': 20,     # smaller tables are too small for percentages to mean anything
+    'STUCK_BATCH_MINUTES': 30,     # an upload still "in progress" after this long counts as interrupted
+    'FREE_SPACE_FACTOR': 3,        # free disk needed, as a multiple of the file's size
 }

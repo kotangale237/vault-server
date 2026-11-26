@@ -4,6 +4,7 @@ import { useDisclosure } from '@mantine/hooks';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 
+import { useAuth } from '../api/auth';
 import client from '../api/client';
 import TierManagePopover from '../components/TierManagePopover';
 import TierTabs from '../components/TierTabs';
@@ -90,6 +91,7 @@ const PAGE_SIZE = 25;
 
 function TierPanel({ tier, tiers, tables, search }) {
   const queryClient = useQueryClient();
+  const { isAdmin } = useAuth();
   const [page, setPage] = useState(1);
   const [editingTable, setEditingTable] = useState(null);
   const [editOpened, { open: openEdit, close: closeEdit }] = useDisclosure(false);
@@ -119,8 +121,8 @@ function TierPanel({ tier, tiers, tables, search }) {
             <Table.Tr>
               <Table.Th>Table</Table.Th>
               <Table.Th>Natural key</Table.Th>
-              <Table.Th>Move to</Table.Th>
-              <Table.Th>Actions</Table.Th>
+              {isAdmin && <Table.Th>Move to</Table.Th>}
+              {isAdmin && <Table.Th>Actions</Table.Th>}
             </Table.Tr>
           </Table.Thead>
           <Table.Tbody>
@@ -137,6 +139,7 @@ function TierPanel({ tier, tiers, tables, search }) {
                     <Badge color="gray" variant="light">No key set -- uses whole row</Badge>
                   )}
                 </Table.Td>
+                {isAdmin && (
                 <Table.Td>
                   <Select
                     size="xs"
@@ -147,11 +150,14 @@ function TierPanel({ tier, tiers, tables, search }) {
                     maw={160}
                   />
                 </Table.Td>
+                )}
+                {isAdmin && (
                 <Table.Td>
                   <Button size="xs" variant="light" onClick={() => { setEditingTable(table); openEdit(); }}>
                     Edit
                   </Button>
                 </Table.Td>
+                )}
               </Table.Tr>
             ))}
           </Table.Tbody>
@@ -173,16 +179,18 @@ export default function CategorizeTables() {
   const [activeTierId, setActiveTierId] = useState(null);
   const [search, setSearch] = useState('');
   const queryClient = useQueryClient();
+  const { isAdmin, loading: authLoading } = useAuth();
 
   const sync = useMutation({
     mutationFn: () => client.post('tracked-tables/sync_from_baseline/', {}),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['tracked-tables'] }),
   });
 
+  // Discovering new tables changes settings, so only admins trigger it.
   useEffect(() => {
-    sync.mutate();
+    if (isAdmin) sync.mutate();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [isAdmin, authLoading]);
 
   useEffect(() => {
     if (tiers && tiers.length > 0 && activeTierId === null) {
@@ -211,7 +219,7 @@ export default function CategorizeTables() {
         tiers={tiers}
         activeTierId={activeTier?.id}
         onChange={(id) => { setActiveTierId(id); setSearch(''); }}
-        rightSection={<TierManagePopover tiers={tiers} tierTableCounts={tierTableCounts} />}
+        rightSection={isAdmin ? <TierManagePopover tiers={tiers} tierTableCounts={tierTableCounts} /> : null}
         searchSection={activeTierTables.length > 10 && (
           <TextInput
             placeholder="Filter by table name"

@@ -1,8 +1,13 @@
+from django.contrib.auth import get_user_model
+from django.contrib.auth import password_validation
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from rest_framework import serializers
 
 from vault_review.models import (
-    AuditLogEntry, DiffRecord, DiffRecordDecision, IntegrityCheck, SyncBatch, Tier, TrackedTable,
+    AuditLogEntry, DiffRecord, DiffRecordDecision, IntegrityCheck, SyncBatch, Tier, TrackedTable, UserProfile,
 )
+from vault_review.permissions import ADMIN, role_of
 
 
 class TierSerializer(serializers.ModelSerializer):
@@ -27,7 +32,10 @@ class SyncBatchSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = SyncBatch
-        fields = ['id', 'batch_type', 'source_filename', 'uploaded_by', 'uploaded_at', 'status', 'error_message']
+        fields = [
+            'id', 'batch_type', 'source_filename', 'uploaded_by', 'uploaded_at', 'status', 'error_message',
+            'diff_summary', 'dump_date', 'file_sha256', 'preflight',
+        ]
 
 
 class DiffRecordDecisionSerializer(serializers.ModelSerializer):
@@ -44,9 +52,15 @@ class DiffRecordSerializer(serializers.ModelSerializer):
     resolved_by = serializers.StringRelatedField()
     decisions = DiffRecordDecisionSerializer(many=True, read_only=True)
     is_disputed = serializers.SerializerMethodField()
+    times_seen = serializers.SerializerMethodField()
 
     def get_tracked_table_name(self, obj):
         return obj.tracked_table.display_name or obj.tracked_table.table_name
+
+    def get_times_seen(self, obj):
+        # Annotated by the list/detail queryset; falls back to a count for a bare instance.
+        value = getattr(obj, 'times_seen', None)
+        return value if value is not None else obj.sightings.count()
 
     def get_is_disputed(self, obj):
         decisions = list(obj.decisions.all())
@@ -58,7 +72,7 @@ class DiffRecordSerializer(serializers.ModelSerializer):
             'id', 'batch', 'batch_filename', 'tracked_table', 'tracked_table_name', 'tier_at_diff_time',
             'natural_key', 'change_type', 'old_value', 'new_value', 'status',
             'resolved_by', 'resolved_at', 'resolution_note', 'created_at',
-            'decisions', 'is_disputed',
+            'decisions', 'is_disputed', 'times_seen',
         ]
         read_only_fields = [
             'batch', 'tracked_table', 'tier_at_diff_time', 'natural_key',
@@ -79,3 +93,90 @@ class IntegrityCheckSerializer(serializers.ModelSerializer):
     class Meta:
         model = IntegrityCheck
         fields = ['id', 'started_at', 'finished_at', 'triggered_by', 'status', 'tables_checked', 'rows_checked', 'details']
+
+
+class UserSerializer(serializers.ModelSerializer):
+    """A person's account: username, full name, role, password.
+
+    full_name/role live on UserProfile, so they're declared write-only here and
+    added to the output by hand (a superuser made with `createsuperuser` has no
+    profile yet and must still list cleanly)."""
+
+    full_name = serializers.CharField(max_length=200, write_only=True)
+    role = serializers.ChoiceField(choices=UserProfile.ROLE_CHOICES, write_only=True)
+    password = serializers.CharField(write_only=True, required=False, trim_whitespace=False)
+
+    class Meta:
+        model = get_user_model()
+        fields = ['id', 'username', 'full_name', 'role', 'is_active', 'password', 'last_login', 'date_joined']
+        read_only_fields = ['last_login', 'date_joined']
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        profile = getattr(instance, 'profile', None)
+        data['full_name'] = profile.full_name if profile else ''
+        data['role'] = role_of(instance) if instance.is_active else (profile.role if profile else None)
+        return data
+
+    def validate_password(self, value):
+        try:
+            password_validation.validate_password(value, user=self.instance)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(list(exc.messages))
+        return value
+
+    def validate(self, attrs):
+        if self.instance is None:
+            if not attrs.get('password'):
+                raise serializers.ValidationError({'password': 'A password is required.'})
+            return attrs
+
+        request = self.context.get('request')
+        new_role = attrs.get('role', role_of(self.instance))
+        new_active = attrs.get('is_active', self.instance.is_active)
+        if request and self.instance.pk == request.user.pk:
+            if new_role != role_of(self.instance) or not new_active:
+                raise serializers.ValidationError(
+                    'You cannot change your own role or deactivate yourself. Ask another admin.'
+                )
+        if role_of(self.instance) == ADMIN and (new_role != ADMIN or not new_active):
+            others = UserProfile.objects.filter(
+                role=ADMIN, user__is_active=True,
+            ).exclude(user=self.instance).exists()
+            if not others:
+                raise serializers.ValidationError('There must always be at least one active admin.')
+        return attrs
+
+    @transaction.atomic
+    def create(self, validated_data):
+        full_name = validated_data.pop('full_name')
+        role = validated_data.pop('role')
+        password = validated_data.pop('password')
+        user = get_user_model()(**validated_data)
+        user.set_password(password)
+        user.save()
+        UserProfile.objects.create(user=user, full_name=full_name, role=role)
+        return user
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        full_name = validated_data.pop('full_name', None)
+        role = validated_data.pop('role', None)
+        password = validated_data.pop('password', None)
+        for field, value in validated_data.items():
+            setattr(instance, field, value)
+        if password:
+            instance.set_password(password)
+        instance.save()
+        if full_name is not None or role is not None:
+            # Edit the profile object already attached to `instance` (not a fresh
+            # copy), otherwise the response would show its stale cached values.
+            profile = getattr(instance, 'profile', None) or UserProfile(
+                user=instance, full_name=instance.username, role=role_of(instance),
+            )
+            if full_name is not None:
+                profile.full_name = full_name
+            if role is not None:
+                profile.role = role
+            profile.save()
+        return instance

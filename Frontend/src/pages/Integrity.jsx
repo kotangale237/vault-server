@@ -1,6 +1,7 @@
 import { Alert, Badge, Button, Code, Group, List, Table, Text, Title } from '@mantine/core';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
+import { useAuth } from '../api/auth';
 import client from '../api/client';
 
 const STATUS_BADGE = {
@@ -49,6 +50,7 @@ function Findings({ check }) {
 
 export default function Integrity() {
   const queryClient = useQueryClient();
+  const { isAdmin, canVote } = useAuth();
 
   const { data: status } = useQuery({
     queryKey: ['integrity-status'],
@@ -78,13 +80,13 @@ export default function Integrity() {
 
   const latest = status?.latest;
   const running = latest?.status === 'running';
-  const needsLedger = status && !status.baseline_empty && !status.ledger_initialized;
+  const needsLedger = isAdmin && status && !status.baseline_empty && !status.ledger_initialized;
 
   return (
     <>
       <Group justify="space-between" mb="md">
         <Title order={3}>Baseline Integrity</Title>
-        {status?.ledger_initialized && (
+        {status?.ledger_initialized && canVote && (
           <Button onClick={() => verify.mutate()} loading={verify.isPending || running} disabled={running}>
             Verify now
           </Button>

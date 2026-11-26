@@ -1,19 +1,25 @@
 import logging
+from datetime import date
 
-from django.db import transaction
+from django.contrib.auth import get_user_model, password_validation
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import connection, transaction
 from django.db.models import Count
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import viewsets
+from rest_framework.authtoken.models import Token
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from vault_review import integrity, pipeline
+from vault_review import decision_memory, integrity, pipeline, upload_checks, upload_gate
+from vault_review.permissions import ADMIN_ONLY, VOTERS, role_of
 from vault_review.models import (
-    AuditLogEntry, DiffRecord, DiffRecordDecision, IntegrityCheck, SyncBatch, Tier, TrackedTable,
+    AuditLogEntry, DiffRecord, DiffRecordDecision, DiffSighting, IntegrityCheck, SyncBatch, Tier, TrackedTable,
 )
 
 from .serializers import (
@@ -23,6 +29,7 @@ from .serializers import (
     SyncBatchSerializer,
     TierSerializer,
     TrackedTableSerializer,
+    UserSerializer,
 )
 
 logger = logging.getLogger(__name__)
@@ -152,23 +159,33 @@ class SyncBatchViewSet(viewsets.ReadOnlyModelViewSet):
         if pipeline.baseline_is_empty():
             return Response({'error': 'Baseline is empty -- use Set Baseline first.'}, status=400)
 
-        uploaded_file = request.FILES.get('file')
-        if not uploaded_file:
-            return Response({'error': 'file is required'}, status=400)
+        checked, error = _check_uploaded_file(request)
+        if error:
+            return error
+        uploaded_file, sha256, dump_date = checked
 
-        batch = SyncBatch.objects.create(
-            batch_type=SyncBatch.TYPE_DIFF,
-            source_filename=uploaded_file.name,
-            dump_file=uploaded_file,
-            uploaded_by=request.user,
-        )
-        AuditLogEntry.objects.create(
-            actor=request.user,
-            action='sync_batch_uploaded',
-            batch=batch,
-            details={'filename': uploaded_file.name},
-        )
-        pipeline.start_batch_processing(batch.id)
+        with transaction.atomic():
+            _serialize_uploads()
+            upload_gate.recover_stuck_batches()
+            busy = _busy_batch(include_waiting=True)
+            if busy:
+                return busy
+            batch = SyncBatch.objects.create(
+                batch_type=SyncBatch.TYPE_DIFF,
+                source_filename=uploaded_file.name,
+                dump_file=uploaded_file,
+                uploaded_by=request.user,
+                file_sha256=sha256,
+                dump_date=dump_date,
+                preflight={'upload_warnings': _upload_warnings(sha256, dump_date)},
+            )
+            AuditLogEntry.objects.create(
+                actor=request.user,
+                action='sync_batch_uploaded',
+                batch=batch,
+                details={'filename': uploaded_file.name, 'sha256': sha256, 'dump_date': str(dump_date or '')},
+            )
+        pipeline.start_batch_processing(batch.id)  # after the commit, so the worker can see the row
         return Response(SyncBatchSerializer(batch).data, status=201)
 
     @action(detail=False, methods=['post'], parser_classes=[MultiPartParser, FormParser])
@@ -180,24 +197,167 @@ class SyncBatchViewSet(viewsets.ReadOnlyModelViewSet):
         if not pipeline.baseline_is_empty():
             return Response({'error': 'Baseline already has data -- use Upload instead.'}, status=400)
 
-        uploaded_file = request.FILES.get('file')
-        if not uploaded_file:
-            return Response({'error': 'file is required'}, status=400)
+        checked, error = _check_uploaded_file(request)
+        if error:
+            return error
+        uploaded_file, sha256, dump_date = checked
 
-        batch = SyncBatch.objects.create(
-            batch_type=SyncBatch.TYPE_SEED_BASELINE,
-            source_filename=uploaded_file.name,
-            dump_file=uploaded_file,
-            uploaded_by=request.user,
-        )
-        AuditLogEntry.objects.create(
-            actor=request.user,
-            action='baseline_seed_uploaded',
-            batch=batch,
-            details={'filename': uploaded_file.name},
-        )
+        with transaction.atomic():
+            _serialize_uploads()
+            upload_gate.recover_stuck_batches()
+            busy = _busy_batch(include_waiting=False)
+            if busy:
+                return busy
+            batch = SyncBatch.objects.create(
+                batch_type=SyncBatch.TYPE_SEED_BASELINE,
+                source_filename=uploaded_file.name,
+                dump_file=uploaded_file,
+                uploaded_by=request.user,
+                file_sha256=sha256,
+                dump_date=dump_date,
+            )
+            AuditLogEntry.objects.create(
+                actor=request.user,
+                action='baseline_seed_uploaded',
+                batch=batch,
+                details={'filename': uploaded_file.name, 'sha256': sha256, 'dump_date': str(dump_date or '')},
+            )
         pipeline.start_baseline_seed(batch.id)
         return Response(SyncBatchSerializer(batch).data, status=201)
+
+    # --- what an admin can do with an upload that was held, failed, or was a mistake ---
+
+    @action(detail=True, methods=['post'])
+    def confirm(self, request, pk=None):
+        """Let a held upload into review anyway, after reading its warnings."""
+        note = str(request.data.get('note') or '').strip()
+        if len(note) < 3:
+            return Response({'error': 'Please type a short reason for confirming this upload.'}, status=400)
+        with transaction.atomic():
+            batch = get_object_or_404(SyncBatch.objects.select_for_update(), pk=pk)
+            if batch.status != SyncBatch.STATUS_AWAITING:
+                return Response({'error': 'This upload is not waiting for confirmation.'}, status=409)
+            batch.status = SyncBatch.STATUS_PENDING
+            batch.error_message = ''
+            batch.save(update_fields=['status', 'error_message'])
+            AuditLogEntry.objects.create(
+                actor=request.user, action='batch_confirmed', batch=batch,
+                details={'note': note, 'warnings': [w.get('code') for w in batch.preflight.get('warnings', [])]},
+            )
+        pipeline.start_batch_processing(batch.id, skip_gate=True)
+        return Response(SyncBatchSerializer(batch).data)
+
+    @action(detail=True, methods=['post'])
+    def discard(self, request, pk=None):
+        """Throw away a held upload. Nothing from it ever reached review."""
+        with transaction.atomic():
+            batch = get_object_or_404(SyncBatch.objects.select_for_update(), pk=pk)
+            if batch.status != SyncBatch.STATUS_AWAITING:
+                return Response({'error': 'This upload is not waiting for confirmation.'}, status=409)
+            batch.status = SyncBatch.STATUS_DISCARDED
+            batch.save(update_fields=['status'])
+            AuditLogEntry.objects.create(
+                actor=request.user, action='batch_discarded', batch=batch,
+                details={'note': str(request.data.get('note') or '').strip()},
+            )
+        return Response(SyncBatchSerializer(batch).data)
+
+    @action(detail=True, methods=['post'])
+    def retry(self, request, pk=None):
+        """Run a failed upload again without uploading the file a second time."""
+        with transaction.atomic():
+            _serialize_uploads()
+            upload_gate.recover_stuck_batches()
+            batch = get_object_or_404(SyncBatch.objects.select_for_update(), pk=pk)
+            if batch.status != SyncBatch.STATUS_FAILED or batch.batch_type != SyncBatch.TYPE_DIFF:
+                return Response({'error': 'Only a failed upload can be retried.'}, status=409)
+            busy = _busy_batch(include_waiting=True)
+            if busy:
+                return busy
+            batch.status = SyncBatch.STATUS_PENDING
+            batch.error_message = ''
+            batch.save(update_fields=['status', 'error_message'])
+            AuditLogEntry.objects.create(actor=request.user, action='batch_retried', batch=batch, details={})
+        pipeline.start_batch_processing(batch.id)
+        return Response(SyncBatchSerializer(batch).data)
+
+    @action(detail=True, methods=['post'])
+    def withdraw(self, request, pk=None):
+        """Undo the most recent upload because it was the wrong file."""
+        batch = get_object_or_404(SyncBatch, pk=pk)
+        try:
+            details = upload_gate.withdraw_batch(batch, request.user, str(request.data.get('note') or '').strip())
+        except upload_gate.WithdrawError as exc:
+            return Response({'error': str(exc)}, status=409)
+        return Response({**SyncBatchSerializer(SyncBatch.objects.get(pk=pk)).data, 'withdrawn': details})
+
+
+# One lock number for "something is starting an upload", so two requests can't both pass the
+# "nothing else is running" check at the same instant.
+_UPLOAD_LOCK_ID = 7_201_001
+
+
+def _serialize_uploads():
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT pg_advisory_xact_lock(%s)', [_UPLOAD_LOCK_ID])
+
+
+def _busy_batch(include_waiting):
+    """A 409 response if another upload is in progress (or waiting on an admin), else None."""
+    if SyncBatch.objects.filter(status__in=SyncBatch.IN_FLIGHT).exists():
+        return Response({'error': 'Another upload is still being processed. Wait for it to finish.'}, status=409)
+    if include_waiting and SyncBatch.objects.filter(status=SyncBatch.STATUS_AWAITING).exists():
+        return Response(
+            {'error': 'An earlier upload is waiting for confirmation. Confirm or discard it first.'}, status=409,
+        )
+    return None
+
+
+def _check_uploaded_file(request):
+    """Validate the file and dump date. Returns ((file, sha256, date), None) or (None, error response)."""
+    uploaded_file = request.FILES.get('file')
+    if not uploaded_file:
+        return None, Response({'error': 'file is required'}, status=400)
+    dump_date = None
+    raw_date = request.data.get('dump_date')
+    if raw_date:
+        try:
+            dump_date = date.fromisoformat(str(raw_date))
+        except ValueError:
+            return None, Response({'error': 'The dump date must look like 2026-11-26.'}, status=400)
+        if dump_date > timezone.localdate():
+            return None, Response({'error': 'The dump date cannot be in the future.'}, status=400)
+    try:
+        sha256 = upload_checks.inspect_upload(uploaded_file)
+    except upload_checks.UploadRejected as exc:
+        return None, Response({'error': str(exc)}, status=400)
+    return (uploaded_file, sha256, dump_date), None
+
+
+def _upload_warnings(sha256, dump_date):
+    """Things worth a second look that only need the file's fingerprint and date."""
+    warnings = []
+    repeat = (
+        SyncBatch.objects.filter(file_sha256=sha256).exclude(status=SyncBatch.STATUS_FAILED)
+        .order_by('-uploaded_at').first()
+    )
+    if repeat:
+        warnings.append({
+            'code': 'duplicate_file',
+            'message': f'This exact file was already uploaded on {timezone.localtime(repeat.uploaded_at):%d %b %Y} '
+                       f'as "{repeat.source_filename}" ({repeat.get_status_display().lower()}).',
+        })
+    last = (
+        SyncBatch.objects.filter(dump_date__isnull=False, status__in=[SyncBatch.STATUS_DIFFED, SyncBatch.STATUS_SEEDED])
+        .order_by('-dump_date').first()
+    )
+    if dump_date and last and dump_date < last.dump_date:
+        warnings.append({
+            'code': 'older_dump',
+            'message': f'This dump is dated {dump_date:%d %b %Y}, which is older than the last upload '
+                       f'({last.dump_date:%d %b %Y}). Old values would look like new changes.',
+        })
+    return warnings
 
 
 VALID_DECISIONS = {
@@ -275,7 +435,9 @@ class DiffRecordViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         queryset = DiffRecord.objects.select_related('tracked_table', 'resolved_by', 'batch') \
-            .prefetch_related('decisions__actor')
+            .prefetch_related('decisions__actor') \
+            .annotate(times_seen=Count('sightings', distinct=True)) \
+            .order_by('-created_at', '-id')
         for param, field in (
             ('batch', 'batch_id'), ('tier', 'tier_at_diff_time'), ('status', 'status'),
             ('change_type', 'change_type'), ('tracked_table', 'tracked_table_id'),
@@ -364,6 +526,43 @@ class DiffRecordViewSet(viewsets.ReadOnlyModelViewSet):
         diff_record = self.get_queryset().get(pk=diff_record.pk)
         return Response({**DiffRecordSerializer(diff_record).data, 'vote_outcome': outcome})
 
+    # Voting is open to reviewers as well as admins; auditors only look.
+    action_roles = {'resolve': VOTERS, 'bulk_approve_new': VOTERS, 'reopen': VOTERS}
+
+    @action(detail=False, methods=['get'])
+    def known(self, request):
+        """Differences already decided in an earlier upload (retained, or
+        rejected as a breach) that the latest upload still shows. They are not
+        in the review queue -- there is nothing new to decide -- but they stay
+        visible here, because the underlying difference at Fusion still exists."""
+        latest = SyncBatch.objects.filter(
+            batch_type=SyncBatch.TYPE_DIFF, status=SyncBatch.STATUS_DIFFED,
+        ).order_by('-uploaded_at').first()
+        queryset = self.get_queryset().filter(status__in=DiffRecord.KNOWN_STATUSES)
+        if latest:
+            seen = DiffSighting.objects.filter(batch=latest).values('record_id')
+            queryset = queryset.filter(id__in=seen)
+        else:
+            queryset = queryset.none()
+        page = self.paginate_queryset(queryset)
+        return self.get_paginated_response(self.get_serializer(page, many=True).data)
+
+    @action(detail=True, methods=['post'])
+    def reopen(self, request, pk=None):
+        """Put a remembered decision back in the review queue, e.g. because
+        the original decision is now in doubt. It needs two fresh votes."""
+        with transaction.atomic():
+            record = get_object_or_404(DiffRecord.objects.select_for_update(), pk=pk)
+            if record.status not in DiffRecord.KNOWN_STATUSES:
+                return Response({'error': 'Only a decided, still-different change can be reopened.'}, status=409)
+            previous = record.status
+            decision_memory.reopen(record)
+            AuditLogEntry.objects.create(
+                actor=request.user, action='diff_record_reopened', batch=record.batch, diff_record=record,
+                details={'previous_decision': previous},
+            )
+        return Response(DiffRecordSerializer(self.get_queryset().get(pk=record.pk)).data)
+
     @action(detail=False, methods=['post'])
     def bulk_approve_new(self, request):
         """Cast this admin's Accept vote on every pending "new" row at once
@@ -416,6 +615,9 @@ class IntegrityCheckViewSet(viewsets.ReadOnlyModelViewSet):
 
     queryset = IntegrityCheck.objects.select_related('triggered_by')
     serializer_class = IntegrityCheckSerializer
+    # Anyone can read results and a reviewer may start a check; setting up the
+    # ledger (initialize) stays admin-only by default.
+    action_roles = {'verify': VOTERS}
 
     @action(detail=False, methods=['get'])
     def status(self, request):
@@ -459,14 +661,74 @@ class AuditLogEntryViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = AuditLogEntrySerializer
 
 
+class UserViewSet(viewsets.ModelViewSet):
+    """Admin-only user management. No delete: a person who has voted or acted
+    is part of the audit trail, so accounts are deactivated, never removed."""
+
+    queryset = get_user_model().objects.select_related('profile').order_by('username')
+    serializer_class = UserSerializer
+    read_roles = ADMIN_ONLY
+    write_roles = ADMIN_ONLY
+    http_method_names = ['get', 'post', 'put', 'patch', 'head', 'options']
+
+    def perform_create(self, serializer):
+        user = serializer.save()
+        AuditLogEntry.objects.create(
+            actor=self.request.user, action='user_created',
+            details={'username': user.username, 'role': user.profile.role},
+        )
+
+    def perform_update(self, serializer):
+        before_role = role_of(serializer.instance)
+        before_active = serializer.instance.is_active
+        resetting_password = bool(serializer.validated_data.get('password'))
+        user = serializer.save()
+        details = {'username': user.username}
+        if user.profile.role != before_role:
+            details['role'] = {'from': before_role, 'to': user.profile.role}
+        if user.is_active != before_active:
+            details['is_active'] = user.is_active
+        AuditLogEntry.objects.create(actor=self.request.user, action='user_updated', details=details)
+        if resetting_password or not user.is_active:
+            # Sign them out everywhere: old sessions must not outlive a reset or a deactivation.
+            Token.objects.filter(user=user).delete()
+            if resetting_password:
+                AuditLogEntry.objects.create(
+                    actor=self.request.user, action='user_password_reset', details={'username': user.username},
+                )
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def change_password(request):
+    """Anyone may change their own password, whatever their role."""
+    old_password = request.data.get('old_password', '')
+    new_password = request.data.get('new_password', '')
+    if not request.user.check_password(old_password):
+        return Response({'error': 'Current password is incorrect.'}, status=400)
+    try:
+        password_validation.validate_password(new_password, request.user)
+    except DjangoValidationError as exc:
+        return Response({'error': ' '.join(exc.messages)}, status=400)
+    request.user.set_password(new_password)
+    request.user.save()
+    Token.objects.filter(user=request.user).delete()
+    token = Token.objects.create(user=request.user)
+    AuditLogEntry.objects.create(actor=request.user, action='password_changed', details={})
+    return Response({'token': token.key})
+
+
 @api_view(['GET'])
 @permission_classes([])
 def whoami(request):
     if not request.user.is_authenticated:
         return Response({'authenticated': False})
+    profile = getattr(request.user, 'profile', None)
     return Response({
         'authenticated': True,
         'username': request.user.username,
+        'full_name': profile.full_name if profile else '',
+        'role': role_of(request.user),
         'is_staff': request.user.is_staff,
         'is_superuser': request.user.is_superuser,
     })

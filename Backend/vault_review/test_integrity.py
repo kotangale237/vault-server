@@ -7,7 +7,9 @@ from rest_framework.test import APIClient
 
 from vault_review import integrity, pipeline
 from vault_review.integrity import row_digest
-from vault_review.models import AuditLogEntry, DiffRecord, IntegrityCheck, SyncBatch, Tier, TrackedTable
+from vault_review.models import (
+    AuditLogEntry, DiffRecord, IntegrityCheck, SyncBatch, Tier, TrackedTable, UserProfile,
+)
 
 
 class RowDigestTests(SimpleTestCase):
@@ -30,6 +32,7 @@ class IntegrityLedgerTests(TestCase):
     @classmethod
     def setUpTestData(cls):
         cls.user = get_user_model().objects.create_user('integrity-admin', password='x')
+        UserProfile.objects.create(user=cls.user, full_name='Integrity Admin', role=UserProfile.ROLE_ADMIN)
         cls.tier = Tier.objects.first() or Tier.objects.create(name='Critical', order=0)
         cls.table = TrackedTable.objects.create(table_name='grades', tier=cls.tier, natural_key_columns=['roll'])
         cls.batch = SyncBatch.objects.create(

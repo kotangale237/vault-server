@@ -155,6 +155,7 @@ function RowStatusBadge({ decisions, isDisputed }) {
 }
 
 function ReviewModal({ record, opened, onClose, onResolved, currentUsername }) {
+  const { canVote } = useAuth();
   const [note, setNote] = useState('');
   const [liveRecord, setLiveRecord] = useState(record);
   const [outcome, setOutcome] = useState(null);
@@ -205,15 +206,19 @@ function ReviewModal({ record, opened, onClose, onResolved, currentUsername }) {
         <Text c="green" size="sm" mt="sm">Both reviewers agree. The change has been applied to the baseline.</Text>
       )}
 
-      <Textarea
-        label="Note (optional)"
-        mt="md"
-        mb="md"
-        value={note}
-        onChange={(e) => setNote(e.currentTarget.value)}
-      />
+      {canVote && (
+        <Textarea
+          label="Note (optional)"
+          mt="md"
+          mb="md"
+          value={note}
+          onChange={(e) => setNote(e.currentTarget.value)}
+        />
+      )}
       {resolve.isError && <Text c="red" size="sm" mb="sm">Could not resolve. Try again.</Text>}
-      {shown.status === 'pending' ? (
+      {!canVote ? (
+        <Text c="dimmed" size="sm" mt="md">Your role is read-only, so you can view this change but not decide on it.</Text>
+      ) : shown.status === 'pending' ? (
         <Group>
           {resolutionActions(shown.change_type).map((action) => {
             const isCurrentDecision = myDecision === action.status;
@@ -249,6 +254,7 @@ function ReviewModal({ record, opened, onClose, onResolved, currentUsername }) {
 
 function ChangeSection({ tierName, trackedTableId, changeType, count, onChanged, currentUsername }) {
   const queryClient = useQueryClient();
+  const { canVote } = useAuth();
   const [page, setPage] = useState(1);
   const [reviewing, setReviewing] = useState(null);
   const pageSize = 25;
@@ -303,7 +309,7 @@ function ChangeSection({ tierName, trackedTableId, changeType, count, onChanged,
         {rows[0]?.batch_filename ? (
           <Text c="dimmed" size="sm">Changes from: {rows[0].batch_filename}</Text>
         ) : <span />}
-        {changeType === 'new' && (
+        {changeType === 'new' && canVote && (
           <Button
             size="xs"
             color="green"
@@ -443,7 +449,7 @@ function parseDownloadFilename(contentDisposition) {
 export default function ReviewChanges() {
   const { data: tiers, isLoading: tiersLoading } = useTiers();
   const { data: globalSummary } = useTableSummary(null);
-  const { username: currentUsername } = useAuth();
+  const { username: currentUsername, isAdmin } = useAuth();
   const [isExportingBaseline, setIsExportingBaseline] = useState(false);
   const [activeTierId, setActiveTierId] = useState(null);
   const [selectedTable, setSelectedTable] = useState(null);
@@ -494,9 +500,11 @@ export default function ReviewChanges() {
             {globalSummary ? `${globalSummary.length} tables have been modified across all tiers` : ' '}
           </Text>
         </Group>
-        <Button variant="light" onClick={exportBaseline} loading={isExportingBaseline}>
-          Export Baseline
-        </Button>
+        {isAdmin && (
+          <Button variant="light" onClick={exportBaseline} loading={isExportingBaseline}>
+            Export Baseline
+          </Button>
+        )}
       </Group>
       <TierTabs tiers={tiers} activeTierId={activeTier?.id} onChange={setActiveTierId} />
       {activeTier ? (

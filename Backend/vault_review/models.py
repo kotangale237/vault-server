@@ -77,6 +77,9 @@ class SyncBatch(models.Model):
     STATUS_SEEDED = 'seeded'
     STATUS_FAILED = 'failed'
     STATUS_APPLIED = 'applied'
+    STATUS_AWAITING = 'needs_confirmation'
+    STATUS_DISCARDED = 'discarded'
+    STATUS_WITHDRAWN = 'withdrawn'
     STATUS_CHOICES = [
         (STATUS_PENDING, 'Pending'),
         (STATUS_STAGING, 'Restoring to staging'),
@@ -85,7 +88,13 @@ class SyncBatch(models.Model):
         (STATUS_SEEDED, 'Baseline seeded'),
         (STATUS_FAILED, 'Failed'),
         (STATUS_APPLIED, 'Applied to baseline'),
+        (STATUS_AWAITING, 'Needs confirmation'),
+        (STATUS_DISCARDED, 'Discarded'),
+        (STATUS_WITHDRAWN, 'Withdrawn'),
     ]
+
+    # An upload in one of these states is still being worked on by a background thread.
+    IN_FLIGHT = (STATUS_PENDING, STATUS_STAGING, STATUS_DIFFING)
 
     batch_type = models.CharField(max_length=20, choices=TYPE_CHOICES, default=TYPE_DIFF)
     source_filename = models.CharField(max_length=500)
@@ -95,6 +104,19 @@ class SyncBatch(models.Model):
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_PENDING)
     staging_db_name = models.CharField(max_length=255, blank=True)
     error_message = models.TextField(blank=True)
+    file_sha256 = models.CharField(max_length=64, blank=True, db_index=True)
+    dump_date = models.DateField(
+        null=True, blank=True, help_text='Date the dump was taken at Fusion, as entered by the uploader.',
+    )
+    preflight = models.JSONField(
+        default=dict, blank=True,
+        help_text='Pre-flight report: warnings and notes found before the upload entered review. See upload_gate.py.',
+    )
+    diff_summary = models.JSONField(
+        default=dict, blank=True,
+        help_text='Once diffed: how many differences were new, already decided earlier, carried over '
+                  'from an unreviewed earlier upload, or superseded. See decision_memory.py.',
+    )
 
     class Meta:
         ordering = ['-uploaded_at']
@@ -119,6 +141,8 @@ class DiffRecord(models.Model):
     STATUS_REJECTED_BREACH = 'rejected_breach'
     STATUS_RETAINED = 'retained'
     STATUS_REMOVED = 'removed'
+    STATUS_SUPERSEDED = 'superseded'
+    STATUS_WITHDRAWN = 'withdrawn'
     STATUS_CHOICES = [
         (STATUS_PENDING, 'Pending review'),
         (STATUS_AUTO_APPLIED, 'Auto-applied'),
@@ -126,7 +150,15 @@ class DiffRecord(models.Model):
         (STATUS_REJECTED_BREACH, 'Rejected -- logged as possible breach'),
         (STATUS_RETAINED, 'Retained on Vault'),
         (STATUS_REMOVED, 'Removed from Vault'),
+        (STATUS_SUPERSEDED, 'Superseded by a newer upload'),
+        (STATUS_WITHDRAWN, 'Withdrawn with its upload'),
     ]
+
+    # Decisions that leave the difference in place (the Vault keeps its own
+    # value, Fusion keeps its different one). If the very same difference
+    # shows up in a later upload there is nothing new to decide, so it is
+    # remembered rather than queued again. See decision_memory.py.
+    KNOWN_STATUSES = (STATUS_RETAINED, STATUS_REJECTED_BREACH)
 
     batch = models.ForeignKey(SyncBatch, on_delete=models.CASCADE, related_name='diff_records')
     tracked_table = models.ForeignKey(TrackedTable, on_delete=models.PROTECT, related_name='diff_records')
@@ -151,15 +183,43 @@ class DiffRecord(models.Model):
     resolved_at = models.DateTimeField(null=True, blank=True)
     resolution_note = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    pair_hash = models.CharField(
+        max_length=64, blank=True, db_index=True,
+        help_text='Signed fingerprint of (table, row key, Vault state, incoming state): identifies this exact '
+                  'difference, so the same one can be recognised in a later upload.',
+    )
+    row_key_hash = models.CharField(
+        max_length=64, blank=True, db_index=True,
+        help_text='Signed fingerprint of (table, row key) only: finds earlier items about the same row.',
+    )
+    superseded_by = models.ForeignKey(
+        SyncBatch, on_delete=models.SET_NULL, null=True, blank=True, related_name='superseded_records',
+        help_text='The upload that replaced this item, so withdrawing that upload can bring it back.',
+    )
 
     class Meta:
         ordering = ['-created_at']
         indexes = [
             models.Index(fields=['batch', 'tracked_table', 'status']),
+            models.Index(fields=['tracked_table', 'status']),
         ]
 
     def __str__(self):
         return f'{self.tracked_table.table_name}: {self.change_type} ({self.natural_key})'
+
+
+class DiffSighting(models.Model):
+    """One upload in which a difference was present.
+
+    Gives an exact history (how many uploads, which was the latest) and lets a
+    withdrawn upload be undone cleanly by deleting just its sightings.
+    """
+
+    record = models.ForeignKey(DiffRecord, on_delete=models.CASCADE, related_name='sightings')
+    batch = models.ForeignKey(SyncBatch, on_delete=models.CASCADE, related_name='sightings')
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['record', 'batch'], name='uniq_sighting_record_batch')]
 
 
 class DiffRecordDecision(models.Model):
@@ -251,3 +311,31 @@ class IntegrityCheck(models.Model):
 
     class Meta:
         ordering = ['-started_at']
+
+
+class UserProfile(models.Model):
+    """Who a person is to the Vault: display name and role.
+
+    Roles (see permissions.py for exactly what each may do):
+    admin    -- full access, including managing users and table settings.
+    reviewer -- votes on changes and runs integrity checks; no settings or uploads.
+    auditor  -- read-only everywhere.
+
+    A user with no profile (and not a superuser) has no access at all.
+    """
+
+    ROLE_ADMIN = 'admin'
+    ROLE_REVIEWER = 'reviewer'
+    ROLE_AUDITOR = 'auditor'
+    ROLE_CHOICES = [
+        (ROLE_ADMIN, 'Admin'),
+        (ROLE_REVIEWER, 'Reviewer'),
+        (ROLE_AUDITOR, 'Auditor'),
+    ]
+
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='profile')
+    full_name = models.CharField(max_length=200)
+    role = models.CharField(max_length=20, choices=ROLE_CHOICES)
+
+    def __str__(self):
+        return f'{self.full_name} ({self.role})'

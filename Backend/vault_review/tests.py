@@ -7,7 +7,9 @@ from django.test import SimpleTestCase, TestCase
 from rest_framework.test import APIClient
 
 from vault_review.dump_safety import UnsafeDumpError, validate_dump_file
-from vault_review.models import AuditLogEntry, DiffRecord, DiffRecordDecision, SyncBatch, Tier, TrackedTable
+from vault_review.models import (
+    AuditLogEntry, DiffRecord, DiffRecordDecision, SyncBatch, Tier, TrackedTable, UserProfile,
+)
 
 
 class DumpSafetyTests(SimpleTestCase):
@@ -102,9 +104,9 @@ class VoteTests(TestCase):
     @classmethod
     def setUpTestData(cls):
         User = get_user_model()
-        cls.u1 = User.objects.create_user('reviewer1', password='x')
-        cls.u2 = User.objects.create_user('reviewer2', password='x')
-        cls.u3 = User.objects.create_user('reviewer3', password='x')
+        cls.u1, cls.u2, cls.u3 = (User.objects.create_user(f'reviewer{i}', password='x') for i in (1, 2, 3))
+        for user in (cls.u1, cls.u2, cls.u3):
+            UserProfile.objects.create(user=user, full_name=user.username, role=UserProfile.ROLE_REVIEWER)
         cls.tier = Tier.objects.first() or Tier.objects.create(name='Critical', order=0)
         cls.table = TrackedTable.objects.create(table_name='grades', tier=cls.tier, natural_key_columns=['roll'])
         cls.batch = SyncBatch.objects.create(

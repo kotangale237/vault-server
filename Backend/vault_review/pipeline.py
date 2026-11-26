@@ -7,6 +7,7 @@ Postgres directly via psycopg2 instead of the ORM.
 import json
 import logging
 import os
+import re
 import subprocess
 import threading
 import time
@@ -15,13 +16,13 @@ from contextlib import contextmanager
 import psycopg2
 import psycopg2.extras
 from django.conf import settings
-from django.db import close_old_connections
+from django.db import close_old_connections, transaction
 from django.utils import timezone
 from psycopg2 import sql
 
-from . import integrity
+from . import decision_memory, integrity
 from .dump_safety import validate_dump_file
-from .models import DiffRecord, SyncBatch, TrackedTable
+from .models import AuditLogEntry, DiffRecord, SyncBatch, TrackedTable
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +88,43 @@ def _run(args, input_text=None):
     return result.stdout
 
 
+def _run_capture(args, input_text=None):
+    """Like _run, but also hands back stderr (psql reports SQL errors there while still exiting 0)."""
+    creds = _db_creds()
+    env = {**os.environ, 'PGPASSWORD': creds['password']}
+    result = subprocess.run(args, env=env, input=input_text, capture_output=True, text=True, errors='replace')
+    if result.returncode != 0:
+        raise RuntimeError(f'{args[0]} failed (exit {result.returncode}): {result.stderr[-4000:]}')
+    return result.stdout, result.stderr
+
+
+# Errors a real Fusion dump always produces when restored somewhere else, and that
+# lose no data: the original owner role doesn't exist here, or the dump was made
+# by a newer PostgreSQL that sets a parameter this one doesn't know.
+_BENIGN_RESTORE_ERRORS = (
+    re.compile(r'role ".*" does not exist'),
+    # PostgreSQL 16+ words the same "OWNER TO <role>" failure this way when the role
+    # exists on this server but the loading user can't act as it.
+    re.compile(r'must be able to SET ROLE ".*"'),
+    re.compile(r'unrecognized configuration parameter'),
+)
+
+
+def classify_restore_errors(stderr):
+    """Split psql's error output into harmless ones and ones that may mean lost data."""
+    total, ignored, unexpected = 0, 0, []
+    for line in stderr.splitlines():
+        if 'ERROR:' not in line:
+            continue
+        total += 1
+        message = line.split('ERROR:', 1)[1].strip()
+        if any(pattern.search(message) for pattern in _BENIGN_RESTORE_ERRORS):
+            ignored += 1
+        elif len(unexpected) < 20:
+            unexpected.append(line.strip()[:300])
+    return {'total': total, 'ignored': ignored, 'unexpected_count': total - ignored, 'unexpected': unexpected}
+
+
 def create_staging_database(db_name):
     with _maintenance_connection() as conn, conn.cursor() as cur:
         cur.execute(sql.SQL('CREATE DATABASE {}').format(sql.Identifier(db_name)))
@@ -118,10 +156,11 @@ def restore_dump(db_name, dump_file_path):
     # refuse a dump carrying psql meta-commands (\! shell, \c, \i, ...).
     validate_dump_file(dump_file_path)
     creds = _db_creds()
-    _run([
+    _, stderr = _run_capture([
         'psql', '-X', '-h', creds['host'], '-p', str(creds['port']), '-U', creds['user'],
         '-d', db_name, '-v', 'ON_ERROR_STOP=0', '-f', str(dump_file_path),
     ])
+    return classify_restore_errors(stderr)
 
 
 def baseline_is_empty():
@@ -413,6 +452,28 @@ def _diff_table(batch, tracked_table, staging_conn, baseline_conn, staging_db_na
     staging_by_key = {_row_key(r, key_cols): r for r in _fetch_rows(staging_conn, table_name)}
     baseline_by_key = {_row_key(r, key_cols): r for r in _fetch_rows(baseline_conn, table_name)}
 
+    memory = decision_memory.TableMemory.load(tracked_table)
+    new_records = []
+    stats = {
+        'baseline_rows': len(baseline_by_key), 'dump_rows': len(staging_by_key),
+        'new': 0, 'conflict': 0, 'missing': 0,          # every difference found
+        'fresh': {'new': 0, 'conflict': 0, 'missing': 0},  # of those, not already decided / waiting
+    }
+
+    def consider(natural_key, change_type, baseline_row, staging_row):
+        stats[change_type] += 1
+        action, pair, row_key = memory.classify(
+            tracked_table.id, natural_key, baseline_row, staging_row, ignored_cols, table_name,
+        )
+        if action != 'new':
+            return  # already decided earlier, or still waiting from an earlier upload
+        stats['fresh'][change_type] += 1
+        new_records.append(DiffRecord(
+            batch=batch, tracked_table=tracked_table, tier_at_diff_time=tracked_table.tier.name,
+            natural_key=natural_key, change_type=change_type, old_value=baseline_row, new_value=staging_row,
+            status=DiffRecord.STATUS_PENDING, pair_hash=pair, row_key_hash=row_key,
+        ))
+
     for key, row in staging_by_key.items():
         natural_key = dict(zip(key_cols, key))
         baseline_row = baseline_by_key.get(key)
@@ -421,25 +482,38 @@ def _diff_table(batch, tracked_table, staging_conn, baseline_conn, staging_db_na
             # including on the very first sync, where every row is "new"
             # against an empty baseline. See apply_resolution() for where an
             # accepted new row actually gets inserted.
-            DiffRecord.objects.create(
-                batch=batch, tracked_table=tracked_table, tier_at_diff_time=tracked_table.tier.name,
-                natural_key=natural_key, change_type=DiffRecord.CHANGE_NEW, new_value=row,
-                status=DiffRecord.STATUS_PENDING,
-            )
+            consider(natural_key, DiffRecord.CHANGE_NEW, None, row)
         elif not _rows_equal(row, baseline_row, ignored_cols):
-            DiffRecord.objects.create(
-                batch=batch, tracked_table=tracked_table, tier_at_diff_time=tracked_table.tier.name,
-                natural_key=natural_key, change_type=DiffRecord.CHANGE_CONFLICT,
-                old_value=baseline_row, new_value=row, status=DiffRecord.STATUS_PENDING,
-            )
+            consider(natural_key, DiffRecord.CHANGE_CONFLICT, baseline_row, row)
 
     for key, row in baseline_by_key.items():
         if key not in staging_by_key:
-            DiffRecord.objects.create(
-                batch=batch, tracked_table=tracked_table, tier_at_diff_time=tracked_table.tier.name,
-                natural_key=dict(zip(key_cols, key)), change_type=DiffRecord.CHANGE_MISSING,
-                old_value=row, status=DiffRecord.STATUS_PENDING,
-            )
+            consider(dict(zip(key_cols, key)), DiffRecord.CHANGE_MISSING, row, None)
+
+    decision_memory.bulk_create_records(new_records, batch)
+    return memory.finish(batch), stats
+
+
+def run_diff_with_stats(batch, staging_conn, baseline_conn, staging_db_name):
+    """Diff every active tracked table against the baseline, all or nothing.
+
+    One transaction: if any table fails, no partial set of differences is left
+    behind in the review queue (and earlier uploads' items aren't half-marked
+    superseded). Returns (summary for the batch, {table name: statistics})."""
+    summary = {'new_pending': 0, 'known': 0, 'carried_over': 0, 'superseded': 0}
+    table_stats = {}
+    with transaction.atomic():
+        for tracked_table in TrackedTable.objects.filter(is_active=True).select_related('tier'):
+            result = _diff_table(batch, tracked_table, staging_conn, baseline_conn, staging_db_name)
+            if result:  # None means the table isn't in this upload
+                counts, stats = result
+                decision_memory.add_counts(summary, counts)
+                table_stats[tracked_table.table_name] = stats
+    return summary, table_stats
+
+
+def run_diff(batch, staging_conn, baseline_conn, staging_db_name):
+    return run_diff_with_stats(batch, staging_conn, baseline_conn, staging_db_name)[0]
 
 
 def apply_resolution(diff_record, conn=None):
@@ -478,7 +552,12 @@ def apply_resolution(diff_record, conn=None):
             conn.close()
 
 
-def process_batch(batch_id):
+def process_batch(batch_id, skip_gate=False):
+    """Load an upload into a scratch database, diff it against the baseline, and
+    either let it into review or hold it for an admin's confirmation (see
+    upload_gate.py). `skip_gate` is set only when an admin has confirmed it."""
+    from . import upload_gate
+
     close_old_connections()
     batch = SyncBatch.objects.get(id=batch_id)
     staging_db = _staging_db_name(batch.id)
@@ -487,8 +566,9 @@ def process_batch(batch_id):
         batch.staging_db_name = staging_db
         batch.save(update_fields=['status', 'staging_db_name'])
 
+        upload_gate.check_free_space(batch.dump_file.size)
         create_staging_database(staging_db)
-        restore_dump(staging_db, batch.dump_file.path)
+        restore_report = restore_dump(staging_db, batch.dump_file.path)
 
         batch.status = SyncBatch.STATUS_DIFFING
         batch.save(update_fields=['status'])
@@ -497,14 +577,26 @@ def process_batch(batch_id):
         staging_conn = psycopg2.connect(dbname=staging_db, **creds)
         baseline_conn = psycopg2.connect(dbname=_baseline_db_name(), **creds)
         try:
-            for tracked_table in TrackedTable.objects.filter(is_active=True).select_related('tier'):
-                _diff_table(batch, tracked_table, staging_conn, baseline_conn, staging_db)
+            result = upload_gate.diff_with_gate(
+                batch, staging_conn, baseline_conn, staging_db, restore_report, skip_gate=skip_gate,
+            )
         finally:
             staging_conn.close()
             baseline_conn.close()
 
-        batch.status = SyncBatch.STATUS_DIFFED
-        batch.save(update_fields=['status'])
+        batch.preflight = result.report
+        if result.held:
+            batch.status = SyncBatch.STATUS_AWAITING
+            batch.save(update_fields=['status', 'preflight'])
+            AuditLogEntry.objects.create(
+                actor=None, action='batch_held_for_confirmation', batch=batch,
+                details={'warnings': [w['code'] for w in result.report['warnings']]},
+            )
+        else:
+            batch.status = SyncBatch.STATUS_DIFFED
+            batch.diff_summary = result.summary
+            batch.save(update_fields=['status', 'diff_summary', 'preflight'])
+            AuditLogEntry.objects.create(actor=None, action='batch_diffed', batch=batch, details=result.summary)
     except Exception as exc:  # noqa: BLE001 -- must never let a background thread die silently
         logger.exception('Sync batch %s failed', batch.id)
         batch.status = SyncBatch.STATUS_FAILED
@@ -518,11 +610,11 @@ def process_batch(batch_id):
         close_old_connections()
 
 
-def start_batch_processing(batch_id):
+def start_batch_processing(batch_id, skip_gate=False):
     # A plain background thread is enough for a single-operator internal
     # tool with infrequent syncs; revisit with a real task queue (Celery,
     # as Fusion itself uses) if that stops being true.
-    threading.Thread(target=process_batch, args=(batch_id,), daemon=True).start()
+    threading.Thread(target=process_batch, args=(batch_id, skip_gate), daemon=True).start()
 
 
 def seed_baseline(batch_id):
@@ -540,7 +632,10 @@ def seed_baseline(batch_id):
         batch.status = SyncBatch.STATUS_STAGING
         batch.save(update_fields=['status'])
 
-        restore_dump(_baseline_db_name(), batch.dump_file.path)
+        restore_report = restore_dump(_baseline_db_name(), batch.dump_file.path)
+        # There is no review step for the first baseline, so loading errors are
+        # recorded on the batch for the admin to see rather than blocking it.
+        batch.preflight = {'restore_errors': restore_report}
 
         with baseline_connection() as conn:
             drop_all_foreign_keys(conn)
@@ -549,7 +644,7 @@ def seed_baseline(batch_id):
         integrity.rebuild_ledger()
 
         batch.status = SyncBatch.STATUS_SEEDED
-        batch.save(update_fields=['status'])
+        batch.save(update_fields=['status', 'preflight'])
     except Exception as exc:  # noqa: BLE001
         logger.exception('Baseline seed for batch %s failed', batch.id)
         batch.status = SyncBatch.STATUS_FAILED
