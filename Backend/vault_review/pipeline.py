@@ -19,6 +19,8 @@ from django.db import close_old_connections
 from django.utils import timezone
 from psycopg2 import sql
 
+from . import integrity
+from .dump_safety import validate_dump_file
 from .models import DiffRecord, SyncBatch, TrackedTable
 
 logger = logging.getLogger(__name__)
@@ -112,9 +114,12 @@ def drop_database(db_name, attempts=3):
 
 
 def restore_dump(db_name, dump_file_path):
+    # Every restore goes through here, so this is the one place that must
+    # refuse a dump carrying psql meta-commands (\! shell, \c, \i, ...).
+    validate_dump_file(dump_file_path)
     creds = _db_creds()
     _run([
-        'psql', '-h', creds['host'], '-p', str(creds['port']), '-U', creds['user'],
+        'psql', '-X', '-h', creds['host'], '-p', str(creds['port']), '-U', creds['user'],
         '-d', db_name, '-v', 'ON_ERROR_STOP=0', '-f', str(dump_file_path),
     ])
 
@@ -123,6 +128,45 @@ def baseline_is_empty():
     with _connection(_baseline_db_name()) as conn, conn.cursor() as cur:
         cur.execute("SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'")
         return cur.fetchone()[0] == 0
+
+
+def _baseline_export_filename_for_today(export_dir):
+    date_part = timezone.localtime().strftime('%d_%m_%y')
+    base_name = f'fusion_{date_part}'
+    candidate = f'{base_name}.sql'
+    if not os.path.exists(os.path.join(export_dir, candidate)):
+        return candidate
+
+    version = 1
+    while True:
+        candidate = f'{base_name}_{version:02d}.sql'
+        if not os.path.exists(os.path.join(export_dir, candidate)):
+            return candidate
+        version += 1
+
+
+def create_baseline_export():
+    """Dump the current baseline DB to MEDIA_ROOT/baseline_exports."""
+    if baseline_is_empty():
+        raise ValueError('Baseline is empty -- nothing to export.')
+
+    export_dir = os.path.join(settings.MEDIA_ROOT, 'baseline_exports')
+    os.makedirs(export_dir, exist_ok=True)
+    filename = _baseline_export_filename_for_today(export_dir)
+    output_path = os.path.join(export_dir, filename)
+    creds = _db_creds()
+
+    try:
+        _run([
+            'pg_dump', '-h', creds['host'], '-p', str(creds['port']), '-U', creds['user'],
+            '-d', _baseline_db_name(), '--no-owner', '--no-privileges', '-f', output_path,
+        ])
+    except Exception:
+        if os.path.exists(output_path):
+            os.remove(output_path)
+        raise
+
+    return output_path, filename
 
 
 def _table_exists(conn, table_name):
@@ -307,14 +351,16 @@ def _ensure_columns_exist(conn, table_name, columns):
 def _insert_baseline_row(conn, table_name, row):
     columns = list(row.keys())
     _ensure_columns_exist(conn, table_name, columns)
-    query = sql.SQL('INSERT INTO {} ({}) VALUES ({})').format(
+    query = sql.SQL('INSERT INTO {} ({}) VALUES ({}) RETURNING *').format(
         sql.Identifier(table_name),
         sql.SQL(', ').join(map(sql.Identifier, columns)),
         sql.SQL(', ').join([sql.Placeholder()] * len(columns)),
     )
-    with conn.cursor() as cur:
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(query, [row[c] for c in columns])
+        stored = [dict(r) for r in cur.fetchall()]
     conn.commit()
+    return [], stored  # (removed rows, added rows) as the database stored them
 
 
 def _update_baseline_row(conn, table_name, key_columns, key_values, new_row):
@@ -322,18 +368,25 @@ def _update_baseline_row(conn, table_name, key_columns, key_values, new_row):
     _ensure_columns_exist(conn, table_name, set_columns)
     set_clause = sql.SQL(', ').join(sql.SQL('{} = %s').format(sql.Identifier(c)) for c in set_columns)
     where_clause = sql.SQL(' AND ').join(sql.SQL('{} = %s').format(sql.Identifier(c)) for c in key_columns)
-    query = sql.SQL('UPDATE {} SET {} WHERE {}').format(sql.Identifier(table_name), set_clause, where_clause)
-    with conn.cursor() as cur:
+    query = sql.SQL('UPDATE {} SET {} WHERE {} RETURNING *').format(sql.Identifier(table_name), set_clause, where_clause)
+    select = sql.SQL('SELECT * FROM {} WHERE {} FOR UPDATE').format(sql.Identifier(table_name), where_clause)
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(select, list(key_values))
+        before = [dict(r) for r in cur.fetchall()]
         cur.execute(query, [new_row[c] for c in set_columns] + list(key_values))
+        after = [dict(r) for r in cur.fetchall()]
     conn.commit()
+    return before, after
 
 
 def _delete_baseline_row(conn, table_name, key_columns, key_values):
     where_clause = sql.SQL(' AND ').join(sql.SQL('{} = %s').format(sql.Identifier(c)) for c in key_columns)
-    query = sql.SQL('DELETE FROM {} WHERE {}').format(sql.Identifier(table_name), where_clause)
-    with conn.cursor() as cur:
+    query = sql.SQL('DELETE FROM {} WHERE {} RETURNING *').format(sql.Identifier(table_name), where_clause)
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(query, list(key_values))
+        deleted = [dict(r) for r in cur.fetchall()]
     conn.commit()
+    return deleted, []
 
 
 def _diff_table(batch, tracked_table, staging_conn, baseline_conn, staging_db_name):
@@ -408,13 +461,18 @@ def apply_resolution(diff_record, conn=None):
     if owns_connection:
         conn = psycopg2.connect(dbname=_baseline_db_name(), **_db_creds())
     try:
+        changed = None
         if diff_record.change_type == DiffRecord.CHANGE_NEW and diff_record.status == DiffRecord.STATUS_ACCEPTED:
-            _insert_baseline_row(conn, table_name, _without_ignored(diff_record.new_value, ignored_columns))
+            changed = _insert_baseline_row(conn, table_name, _without_ignored(diff_record.new_value, ignored_columns))
         elif diff_record.change_type == DiffRecord.CHANGE_CONFLICT and diff_record.status == DiffRecord.STATUS_ACCEPTED:
             new_row = _without_ignored(diff_record.new_value, ignored_columns)
-            _update_baseline_row(conn, table_name, key_columns, key_values, new_row)
+            changed = _update_baseline_row(conn, table_name, key_columns, key_values, new_row)
         elif diff_record.change_type == DiffRecord.CHANGE_MISSING and diff_record.status == DiffRecord.STATUS_REMOVED:
-            _delete_baseline_row(conn, table_name, key_columns, key_values)
+            changed = _delete_baseline_row(conn, table_name, key_columns, key_values)
+        if changed:
+            # Mirror the write into the integrity ledger, so it isn't later
+            # mistaken for tampering. See integrity.py.
+            integrity.record_change(table_name, removed_rows=changed[0], added_rows=changed[1])
     finally:
         if owns_connection:
             conn.close()
@@ -486,6 +544,9 @@ def seed_baseline(batch_id):
 
         with baseline_connection() as conn:
             drop_all_foreign_keys(conn)
+
+        # The first reviewed dump is the root of trust: fingerprint it now.
+        integrity.rebuild_ledger()
 
         batch.status = SyncBatch.STATUS_SEEDED
         batch.save(update_fields=['status'])

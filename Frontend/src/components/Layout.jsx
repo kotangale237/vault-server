@@ -1,5 +1,5 @@
 import { AppShell, Avatar, Badge, Box, Button, Divider, Group, NavLink, Text } from '@mantine/core';
-import { ClipboardText, ListChecks, SignOut, Table, UploadSimple } from '@phosphor-icons/react';
+import { ClipboardText, ListChecks, ShieldCheck, SignOut, Table, UploadSimple } from '@phosphor-icons/react';
 import { useQuery } from '@tanstack/react-query';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 
@@ -11,6 +11,7 @@ const NAV_ITEMS = [
   { path: '/uploads', label: 'Uploads', icon: UploadSimple },
   { path: '/review-changes', label: 'Review Changes', icon: ListChecks, badge: true },
   { path: '/categorize-tables', label: 'Categorize Tables', icon: Table },
+  { path: '/integrity', label: 'Integrity', icon: ShieldCheck },
   { path: '/audit-log', label: 'Audit Log', icon: ClipboardText },
 ];
 

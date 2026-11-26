@@ -207,3 +207,47 @@ class AuditLogEntry(models.Model):
 
     def __str__(self):
         return f'{self.timestamp:%Y-%m-%d %H:%M:%S} {self.action}'
+
+
+class BaselineRowHash(models.Model):
+    """The integrity ledger: one signed fingerprint per distinct baseline row.
+
+    Only the Vault's own code writes here, at the same moment it writes the
+    baseline (see integrity.record_change). Anything in the baseline that
+    isn't accounted for by this ledger got there some other way.
+    `count` exists because keyless tables can legitimately hold identical rows.
+    """
+
+    table_name = models.CharField(max_length=255)
+    row_hash = models.CharField(max_length=64)
+    count = models.PositiveIntegerField(default=1)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['table_name', 'row_hash'], name='uniq_ledger_table_hash')]
+
+
+class IntegrityCheck(models.Model):
+    STATUS_RUNNING = 'running'
+    STATUS_OK = 'ok'
+    STATUS_TAMPERED = 'tampered'
+    STATUS_ERROR = 'error'
+    STATUS_CHOICES = [
+        (STATUS_RUNNING, 'Running'),
+        (STATUS_OK, 'Baseline matches ledger'),
+        (STATUS_TAMPERED, 'Baseline differs from ledger'),
+        (STATUS_ERROR, 'Check failed to run'),
+    ]
+
+    started_at = models.DateTimeField(auto_now_add=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    triggered_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='integrity_checks',
+        help_text='Empty when run from the scheduled command.',
+    )
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_RUNNING)
+    tables_checked = models.PositiveIntegerField(default=0)
+    rows_checked = models.PositiveIntegerField(default=0)
+    details = models.JSONField(encoder=DjangoJSONEncoder, default=dict, blank=True)
+
+    class Meta:
+        ordering = ['-started_at']

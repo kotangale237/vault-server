@@ -13,6 +13,11 @@ DEBUG = False
 # running production with a known/insecure key.
 SECRET_KEY = os.environ['SECRET_KEY']
 
+# Signs the baseline integrity ledger. Must live only in the environment (not
+# the database) and must never change once a ledger exists -- changing it makes
+# every stored fingerprint stop matching. Back it up separately from the DB.
+INTEGRITY_KEY = os.environ['INTEGRITY_KEY']
+
 ALLOWED_HOSTS = [h.strip() for h in os.environ['ALLOWED_HOSTS'].split(',') if h.strip()]
 
 DATABASES = {

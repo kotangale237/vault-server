@@ -86,6 +86,10 @@ REST_FRAMEWORK = {
     ],
 }
 
+# Needed so the frontend can read FileResponse's Content-Disposition header
+# and preserve server-generated export filenames.
+CORS_EXPOSE_HEADERS = ['Content-Disposition']
+
 # Without this, exceptions logged via logging.getLogger(__name__).exception(...)
 # in vault_review (e.g. a failed staging-database cleanup) have no handler and
 # vanish silently instead of reaching the console -- Django's own default

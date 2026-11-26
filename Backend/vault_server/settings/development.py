@@ -15,6 +15,9 @@ SECRET_KEY = os.environ.get('SECRET_KEY', 'dev-only-insecure-secret-key-do-not-d
 
 ALLOWED_HOSTS = ['*']
 
+# Signs the baseline integrity ledger. Dev-only fallback, like SECRET_KEY above.
+INTEGRITY_KEY = os.environ.get('INTEGRITY_KEY', 'dev-only-insecure-integrity-key-do-not-deploy')
+
 DATABASES = {
     # Vault's own app metadata: TrackedTable config, SyncBatch, DiffRecord, AuditLogEntry.
     'default': {

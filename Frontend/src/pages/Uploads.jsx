@@ -48,21 +48,24 @@ export default function Uploads() {
     },
   });
 
-  const baselineIsEmpty = baselineStatus?.is_empty ?? false;
+  const baselineStatusKnown = baselineStatus !== undefined;
+  const baselineIsEmpty = baselineStatus?.is_empty === true;
 
   return (
     <>
       <Group justify="space-between" mb="md">
         <Title order={3}>Uploads</Title>
         <Group gap="sm">
-          {baselineIsEmpty && (
+          {baselineStatusKnown && baselineIsEmpty && (
             <FileButton onChange={(file) => file && setBaseline.mutate(file)} accept=".sql">
               {(props) => <Button {...props} color="blue" loading={setBaseline.isPending}>Set Baseline</Button>}
             </FileButton>
           )}
-          <FileButton onChange={(file) => file && upload.mutate(file)} accept=".sql">
-            {(props) => <Button {...props} loading={upload.isPending}>Upload dump</Button>}
-          </FileButton>
+          {baselineStatusKnown && !baselineIsEmpty && (
+            <FileButton onChange={(file) => file && upload.mutate(file)} accept=".sql">
+              {(props) => <Button {...props} loading={upload.isPending}>Upload dump</Button>}
+            </FileButton>
+          )}
         </Group>
       </Group>
       {baselineIsEmpty && (

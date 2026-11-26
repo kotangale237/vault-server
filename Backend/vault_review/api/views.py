@@ -1,4 +1,9 @@
+import logging
+
+from django.db import transaction
 from django.db.models import Count
+from django.http import FileResponse
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import viewsets
 from rest_framework.decorators import action, api_view, permission_classes
@@ -6,16 +11,21 @@ from rest_framework.pagination import PageNumberPagination
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 
-from vault_review import pipeline
-from vault_review.models import AuditLogEntry, DiffRecord, DiffRecordDecision, SyncBatch, Tier, TrackedTable
+from vault_review import integrity, pipeline
+from vault_review.models import (
+    AuditLogEntry, DiffRecord, DiffRecordDecision, IntegrityCheck, SyncBatch, Tier, TrackedTable,
+)
 
 from .serializers import (
     AuditLogEntrySerializer,
     DiffRecordSerializer,
+    IntegrityCheckSerializer,
     SyncBatchSerializer,
     TierSerializer,
     TrackedTableSerializer,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class TierViewSet(viewsets.ModelViewSet):
@@ -108,8 +118,40 @@ class SyncBatchViewSet(viewsets.ReadOnlyModelViewSet):
     def baseline_status(self, request):
         return Response({'is_empty': pipeline.baseline_is_empty()})
 
+    def _export_baseline_response(self, request):
+        try:
+            output_path, filename = pipeline.create_baseline_export()
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=400)
+        except Exception as exc:  # noqa: BLE001 -- endpoint should return controlled error payload
+            logger.exception('Failed to export baseline')
+            return Response({'error': f'Could not export baseline: {exc}'}, status=500)
+
+        AuditLogEntry.objects.create(
+            actor=request.user,
+            action='baseline_exported',
+            details={'filename': filename},
+        )
+        return FileResponse(
+            open(output_path, 'rb'),
+            as_attachment=True,
+            filename=filename,
+            content_type='application/sql',
+        )
+
+    @action(detail=False, methods=['post'])
+    def export_baseline(self, request):
+        return self._export_baseline_response(request)
+
+    @action(detail=False, methods=['post'])
+    def save_snapshot(self, request):
+        return self._export_baseline_response(request)
+
     @action(detail=False, methods=['post'], parser_classes=[MultiPartParser, FormParser])
     def upload(self, request):
+        if pipeline.baseline_is_empty():
+            return Response({'error': 'Baseline is empty -- use Set Baseline first.'}, status=400)
+
         uploaded_file = request.FILES.get('file')
         if not uploaded_file:
             return Response({'error': 'file is required'}, status=400)
@@ -173,44 +215,52 @@ def _cast_vote(diff_record, user, decision, note, conn=None):
     the baseline. Disagreeing votes leave the row disputed rather than
     picking a side automatically.
 
-    Returns one of 'awaiting_second', 'applied', 'disputed', or 'error'
-    (with an accompanying message) for the caller to report back.
+    Returns one of 'awaiting_second', 'applied', 'disputed',
+    'already_resolved', or 'error' (with an accompanying message) for the
+    caller to report back.
+
+    The record is row-locked and its status re-checked inside the lock, so a
+    record that has already been applied can never be applied again (a third
+    matching vote used to re-run the baseline write), and two concurrent
+    "second" votes can't both apply it.
     """
-    DiffRecordDecision.objects.update_or_create(
-        diff_record=diff_record, actor=user, defaults={'decision': decision, 'note': note},
-    )
-    AuditLogEntry.objects.create(
-        actor=user, action=f'diff_record_vote_{decision}', batch=diff_record.batch,
-        diff_record=diff_record, details={'note': note},
-    )
+    with transaction.atomic():
+        diff_record = DiffRecord.objects.select_for_update().get(pk=diff_record.pk)
+        if diff_record.status != DiffRecord.STATUS_PENDING:
+            return 'already_resolved', None
 
-    # A fresh query, not diff_record.decisions.all() -- if the caller's
-    # queryset prefetch_related'd decisions, that cache was captured before
-    # the update_or_create() above and would miss the vote just recorded.
-    decisions = list(DiffRecordDecision.objects.filter(diff_record=diff_record))
-    distinct_actors = {d.actor_id for d in decisions}
-    if len(distinct_actors) < 2:
-        return 'awaiting_second', None
+        DiffRecordDecision.objects.update_or_create(
+            diff_record=diff_record, actor=user, defaults={'decision': decision, 'note': note},
+        )
+        AuditLogEntry.objects.create(
+            actor=user, action=f'diff_record_vote_{decision}', batch=diff_record.batch,
+            diff_record=diff_record, details={'note': note},
+        )
 
-    distinct_decisions = {d.decision for d in decisions}
-    if len(distinct_decisions) > 1:
-        return 'disputed', None
+        decisions = list(DiffRecordDecision.objects.filter(diff_record=diff_record))
+        distinct_actors = {d.actor_id for d in decisions}
+        if len(distinct_actors) < 2:
+            return 'awaiting_second', None
 
-    diff_record.status = decision
-    diff_record.resolution_note = note
-    try:
-        pipeline.apply_resolution(diff_record, conn=conn)
-    except Exception as exc:  # noqa: BLE001
-        return 'error', str(exc)
+        distinct_decisions = {d.decision for d in decisions}
+        if len(distinct_decisions) > 1:
+            return 'disputed', None
 
-    diff_record.resolved_by = user
-    diff_record.resolved_at = timezone.now()
-    diff_record.save()
-    AuditLogEntry.objects.create(
-        actor=user, action=f'diff_record_{decision}', batch=diff_record.batch,
-        diff_record=diff_record, details={'note': note, 'consensus_of': [str(a) for a in distinct_actors]},
-    )
-    return 'applied', None
+        diff_record.status = decision
+        diff_record.resolution_note = note
+        try:
+            pipeline.apply_resolution(diff_record, conn=conn)
+        except Exception as exc:  # noqa: BLE001
+            return 'error', str(exc)
+
+        diff_record.resolved_by = user
+        diff_record.resolved_at = timezone.now()
+        diff_record.save()
+        AuditLogEntry.objects.create(
+            actor=user, action=f'diff_record_{decision}', batch=diff_record.batch,
+            diff_record=diff_record, details={'note': note, 'consensus_of': [str(a) for a in distinct_actors]},
+        )
+        return 'applied', None
 
 
 class DiffRecordPagination(PageNumberPagination):
@@ -298,7 +348,7 @@ class DiffRecordViewSet(viewsets.ReadOnlyModelViewSet):
         """Record this admin's decision on one diff -- dual control, see
         _cast_vote(). One vote alone never applies anything; it takes a
         second, different admin recording the same decision."""
-        diff_record = self.get_queryset().get(pk=pk)
+        diff_record = get_object_or_404(self.get_queryset(), pk=pk)
         decision = request.data.get('status')
         note = request.data.get('note', '')
 
@@ -306,6 +356,8 @@ class DiffRecordViewSet(viewsets.ReadOnlyModelViewSet):
             return Response({'error': f'status must be one of {sorted(VALID_DECISIONS)}'}, status=400)
 
         outcome, error = _cast_vote(diff_record, request.user, decision, note)
+        if outcome == 'already_resolved':
+            return Response({'error': 'This change has already been resolved.'}, status=409)
         if outcome == 'error':
             return Response({'error': f'Could not apply to baseline: {error}'}, status=500)
 
@@ -320,13 +372,17 @@ class DiffRecordViewSet(viewsets.ReadOnlyModelViewSet):
         Accept on it. Reserved for new rows only; conflicts and missing
         rows always need individual review regardless of tier."""
         queryset = self.get_queryset().filter(
-            change_type=DiffRecord.CHANGE_NEW, status=DiffRecord.STATUS_PENDING,
+            change_type=DiffRecord.CHANGE_NEW,
+            status=DiffRecord.STATUS_PENDING,
+        ).exclude(
+            decisions__actor=request.user,
+            decisions__decision=DiffRecord.STATUS_ACCEPTED,
         )
         batch_id = request.data.get('batch')
         if batch_id:
             queryset = queryset.filter(batch_id=batch_id)
 
-        applied, awaiting_second, disputed, failed = 0, 0, 0, []
+        applied, awaiting_second, disputed, skipped, failed = 0, 0, 0, 0, []
         with pipeline.baseline_connection() as conn:
             for diff_record in queryset:
                 outcome, error = _cast_vote(diff_record, request.user, DiffRecord.STATUS_ACCEPTED, '', conn=conn)
@@ -338,14 +394,64 @@ class DiffRecordViewSet(viewsets.ReadOnlyModelViewSet):
                     awaiting_second += 1
                 elif outcome == 'disputed':
                     disputed += 1
+                elif outcome == 'already_resolved':
+                    skipped += 1  # resolved by someone else mid-run
 
+        summary = {
+            'applied': applied, 'awaiting_second': awaiting_second, 'disputed': disputed,
+            'skipped': skipped, 'failed': failed,
+        }
         AuditLogEntry.objects.create(
             actor=request.user,
             action='diff_records_bulk_voted_accept_new',
             batch_id=batch_id or None,
-            details={'applied': applied, 'awaiting_second': awaiting_second, 'disputed': disputed, 'failed': failed},
+            details=summary,
         )
-        return Response({'applied': applied, 'awaiting_second': awaiting_second, 'disputed': disputed, 'failed': failed})
+        return Response(summary)
+
+
+class IntegrityCheckViewSet(viewsets.ReadOnlyModelViewSet):
+    """Baseline integrity: is the baseline exactly what the Vault itself wrote?
+    See integrity.py for how the ledger works."""
+
+    queryset = IntegrityCheck.objects.select_related('triggered_by')
+    serializer_class = IntegrityCheckSerializer
+
+    @action(detail=False, methods=['get'])
+    def status(self, request):
+        latest = IntegrityCheck.objects.select_related('triggered_by').first()
+        return Response({
+            'baseline_empty': pipeline.baseline_is_empty(),
+            'ledger_initialized': not integrity.ledger_is_empty(),
+            'latest': IntegrityCheckSerializer(latest).data if latest else None,
+        })
+
+    @action(detail=False, methods=['post'])
+    def verify(self, request):
+        if integrity.ledger_is_empty():
+            return Response({'error': 'No ledger yet -- initialise it first.'}, status=400)
+        # Starting a second scan while one runs just doubles the database load.
+        if IntegrityCheck.objects.filter(status=IntegrityCheck.STATUS_RUNNING).exists():
+            return Response({'error': 'A check is already running.'}, status=409)
+        check = IntegrityCheck.objects.create(triggered_by=request.user)
+        AuditLogEntry.objects.create(actor=request.user, action='integrity_check_started', details={'check_id': check.pk})
+        integrity.run_check_in_background(check.pk)
+        return Response(IntegrityCheckSerializer(check).data, status=202)
+
+    @action(detail=False, methods=['post'])
+    def initialize(self, request):
+        """One-time: fingerprint a baseline that already exists but predates
+        the ledger. Refused once a ledger exists, because rebuilding later
+        would simply bless whatever is in the baseline at that moment --
+        tampering included. (A freshly seeded baseline gets its ledger
+        automatically.)"""
+        if pipeline.baseline_is_empty():
+            return Response({'error': 'Baseline is empty -- set the baseline first.'}, status=400)
+        if not integrity.ledger_is_empty():
+            return Response({'error': 'A ledger already exists and cannot be rebuilt.'}, status=409)
+        rows = integrity.rebuild_ledger()
+        AuditLogEntry.objects.create(actor=request.user, action='integrity_ledger_initialized', details={'rows': rows})
+        return Response({'rows': rows}, status=201)
 
 
 class AuditLogEntryViewSet(viewsets.ReadOnlyModelViewSet):

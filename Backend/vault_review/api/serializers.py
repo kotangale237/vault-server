@@ -1,6 +1,8 @@
 from rest_framework import serializers
 
-from vault_review.models import AuditLogEntry, DiffRecord, DiffRecordDecision, SyncBatch, Tier, TrackedTable
+from vault_review.models import (
+    AuditLogEntry, DiffRecord, DiffRecordDecision, IntegrityCheck, SyncBatch, Tier, TrackedTable,
+)
 
 
 class TierSerializer(serializers.ModelSerializer):
@@ -70,3 +72,10 @@ class AuditLogEntrySerializer(serializers.ModelSerializer):
     class Meta:
         model = AuditLogEntry
         fields = ['id', 'timestamp', 'actor', 'action', 'batch', 'diff_record', 'details']
+
+class IntegrityCheckSerializer(serializers.ModelSerializer):
+    triggered_by = serializers.StringRelatedField()
+
+    class Meta:
+        model = IntegrityCheck
+        fields = ['id', 'started_at', 'finished_at', 'triggered_by', 'status', 'tables_checked', 'rows_checked', 'details']

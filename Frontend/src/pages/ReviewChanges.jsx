@@ -127,7 +127,7 @@ function ConflictComparison({ oldValue, newValue }) {
 // what the first admin picked before casting their own.
 function VotesList({ decisions, currentUsername }) {
   if (!decisions || decisions.length === 0) {
-    return <Text c="dimmed" size="sm">No votes yet.</Text>;
+    return <Text c="dimmed" size="sm">No review decisions yet.</Text>;
   }
   return (
     <Table withTableBorder verticalSpacing={4} style={{ tableLayout: 'fixed', width: '100%' }}>
@@ -151,13 +151,14 @@ function VotesList({ decisions, currentUsername }) {
 function RowStatusBadge({ decisions, isDisputed }) {
   if (isDisputed) return <Badge color="red" variant="filled">Disputed</Badge>;
   if (!decisions || decisions.length === 0) return null;
-  return <Badge color="blue" variant="light">1/2 voted ({decisions[0].actor})</Badge>;
+  return <Badge color="blue" variant="light">1 of 2 reviewers ({decisions[0].actor})</Badge>;
 }
 
 function ReviewModal({ record, opened, onClose, onResolved, currentUsername }) {
   const [note, setNote] = useState('');
   const [liveRecord, setLiveRecord] = useState(record);
   const [outcome, setOutcome] = useState(null);
+  const [pendingDecision, setPendingDecision] = useState(null);
 
   const resolve = useMutation({
     mutationFn: (status) => client.post(`diff-records/${record.id}/resolve/`, { status, note }),
@@ -166,6 +167,7 @@ function ReviewModal({ record, opened, onClose, onResolved, currentUsername }) {
       setLiveRecord(updated);
       setOutcome(vote_outcome);
       setNote('');
+      setPendingDecision(null);
       onResolved();
     },
   });
@@ -174,6 +176,7 @@ function ReviewModal({ record, opened, onClose, onResolved, currentUsername }) {
 
   const shown = liveRecord ?? record;
   const myVote = (shown.decisions ?? []).find((d) => d.actor === currentUsername);
+  const myDecision = myVote?.decision ?? null;
 
   return (
     <Modal opened={opened} onClose={onClose} title={shown.tracked_table_name} size="lg">
@@ -189,17 +192,17 @@ function ReviewModal({ record, opened, onClose, onResolved, currentUsername }) {
         <FieldList value={shown.change_type === 'missing' ? shown.old_value : shown.new_value} />
       )}
 
-      <Text fw={600} size="sm" mt="md" mb={4}>Votes ({(shown.decisions ?? []).length}/2 needed to apply)</Text>
+      <Text fw={600} size="sm" mt="md" mb={4}>Approval required: {Math.max(0, (shown.decisions ?? []).length)} of 2 reviewers</Text>
       <VotesList decisions={shown.decisions} currentUsername={currentUsername} />
 
       {outcome === 'disputed' && (
-        <Text c="red" size="sm" mt="sm">Admins disagree -- flagged as disputed and left pending. A second review is needed to settle it.</Text>
+        <Text c="red" size="sm" mt="sm">Reviewers disagree and the decision remains pending. A second reviewer must resolve the conflict.</Text>
       )}
       {outcome === 'awaiting_second' && (
-        <Text c="blue" size="sm" mt="sm">Vote recorded. Waiting on a second, different admin to confirm before this is applied.</Text>
+        <Text c="blue" size="sm" mt="sm">Decision recorded. Awaiting a second reviewer to confirm before the change is applied.</Text>
       )}
       {outcome === 'applied' && (
-        <Text c="green" size="sm" mt="sm">Both admins agree -- applied to the baseline.</Text>
+        <Text c="green" size="sm" mt="sm">Both reviewers agree. The change has been applied to the baseline.</Text>
       )}
 
       <Textarea
@@ -212,16 +215,30 @@ function ReviewModal({ record, opened, onClose, onResolved, currentUsername }) {
       {resolve.isError && <Text c="red" size="sm" mb="sm">Could not resolve. Try again.</Text>}
       {shown.status === 'pending' ? (
         <Group>
-          {resolutionActions(shown.change_type).map((action) => (
-            <Button
-              key={action.status}
-              color={action.color}
-              loading={resolve.isPending}
-              onClick={() => resolve.mutate(action.status)}
-            >
-              {myVote ? `Change vote to "${action.label}"` : `Vote: ${action.label}`}
-            </Button>
-          ))}
+          {resolutionActions(shown.change_type).map((action) => {
+            const isCurrentDecision = myDecision === action.status;
+            const isPendingChoice = pendingDecision === action.status;
+            const isDisabled = isCurrentDecision || (pendingDecision !== null && !isPendingChoice);
+
+            return (
+              <Button
+                key={action.status}
+                color={action.color}
+                loading={resolve.isPending && pendingDecision === action.status}
+                disabled={isDisabled}
+                onClick={() => {
+                  if (isCurrentDecision) return;
+                  if (isPendingChoice) {
+                    resolve.mutate(action.status);
+                    return;
+                  }
+                  setPendingDecision(action.status);
+                }}
+              >
+                {isCurrentDecision ? `Selected: ${action.label}` : isPendingChoice ? `Confirm: ${action.label}` : action.label}
+              </Button>
+            );
+          })}
         </Group>
       ) : (
         <Text c="dimmed" size="sm">Resolved -- no further action needed.</Text>
@@ -256,8 +273,8 @@ function ChangeSection({ tierName, trackedTableId, changeType, count, onChanged,
       if (result.disputed) parts.push(`${result.disputed} disputed`);
       if (result.failed?.length) parts.push(`${result.failed.length} failed`);
       notifications.show({
-        title: 'Accept vote cast on new rows',
-        message: parts.join(', ') || 'Nothing to vote on.',
+        title: 'Approval recorded for new rows',
+        message: parts.join(', ') || 'Nothing to approve.',
         color: result.failed?.length ? 'red' : 'blue',
       });
     },
@@ -274,6 +291,7 @@ function ChangeSection({ tierName, trackedTableId, changeType, count, onChanged,
 
   const rows = data?.results ?? [];
   const pageCount = data ? Math.max(1, Math.ceil(data.count / pageSize)) : 1;
+  const hasPendingRowsForUser = rows.some((row) => !(row.decisions ?? []).some((d) => d.actor === currentUsername && d.decision === 'accepted'));
   // Missing rows only have old_value (they're gone from the upload); everything
   // else shows new_value -- the incoming data is what a reviewer needs to see.
   const rowValue = (row) => (row.change_type === 'missing' ? row.old_value : row.new_value);
@@ -286,8 +304,14 @@ function ChangeSection({ tierName, trackedTableId, changeType, count, onChanged,
           <Text c="dimmed" size="sm">Changes from: {rows[0].batch_filename}</Text>
         ) : <span />}
         {changeType === 'new' && (
-          <Button size="xs" color="green" loading={bulkApproveNew.isPending} onClick={() => bulkApproveNew.mutate()}>
-            Vote Accept on all new rows ({count})
+          <Button
+            size="xs"
+            color="green"
+            loading={bulkApproveNew.isPending}
+            disabled={!hasPendingRowsForUser || bulkApproveNew.isPending}
+            onClick={() => hasPendingRowsForUser && bulkApproveNew.mutate()}
+          >
+            Approve all new rows ({count})
           </Button>
         )}
       </Group>
@@ -408,12 +432,43 @@ function TableListView({ tierName, onSelectTable }) {
   );
 }
 
+function parseDownloadFilename(contentDisposition) {
+  if (!contentDisposition) return null;
+  const utf8Match = contentDisposition.match(/filename\*=UTF-8''([^;]+)/i);
+  if (utf8Match?.[1]) return decodeURIComponent(utf8Match[1]);
+  const plainMatch = contentDisposition.match(/filename="?([^"]+)"?/i);
+  return plainMatch?.[1] ?? null;
+}
+
 export default function ReviewChanges() {
   const { data: tiers, isLoading: tiersLoading } = useTiers();
   const { data: globalSummary } = useTableSummary(null);
   const { username: currentUsername } = useAuth();
+  const [isExportingBaseline, setIsExportingBaseline] = useState(false);
   const [activeTierId, setActiveTierId] = useState(null);
   const [selectedTable, setSelectedTable] = useState(null);
+
+  const exportBaseline = async () => {
+    setIsExportingBaseline(true);
+    try {
+      const response = await client.post('sync-batches/export_baseline/', {}, { responseType: 'blob' });
+      const filename = parseDownloadFilename(response.headers['content-disposition']) ?? 'fusion_export.sql';
+      const blobUrl = window.URL.createObjectURL(new Blob([response.data], { type: 'application/sql' }));
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(blobUrl);
+      notifications.show({ title: 'Baseline exported', message: `${filename} downloaded.`, color: 'green' });
+    } catch (error) {
+      const message = error?.response?.data?.error ?? 'Could not export baseline.';
+      notifications.show({ title: 'Export failed', message, color: 'red' });
+    } finally {
+      setIsExportingBaseline(false);
+    }
+  };
 
   if (tiersLoading) return <Text c="dimmed">Loading...</Text>;
 
@@ -432,11 +487,16 @@ export default function ReviewChanges() {
 
   return (
     <>
-      <Group gap="xs" mb="lg" align="baseline">
-        <Title order={3}>Review Changes</Title>
-        <Text c="dimmed" size="sm">
-          {globalSummary ? `${globalSummary.length} tables have been modified across all tiers` : ' '}
-        </Text>
+      <Group justify="space-between" mb="lg" align="flex-end">
+        <Group gap="xs" align="baseline">
+          <Title order={3}>Review Changes</Title>
+          <Text c="dimmed" size="sm">
+            {globalSummary ? `${globalSummary.length} tables have been modified across all tiers` : ' '}
+          </Text>
+        </Group>
+        <Button variant="light" onClick={exportBaseline} loading={isExportingBaseline}>
+          Export Baseline
+        </Button>
       </Group>
       <TierTabs tiers={tiers} activeTierId={activeTier?.id} onChange={setActiveTierId} />
       {activeTier ? (
