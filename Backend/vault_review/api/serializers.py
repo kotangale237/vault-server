@@ -7,7 +7,7 @@ from rest_framework import serializers
 from vault_review.models import (
     AuditLogEntry, DiffRecord, DiffRecordDecision, IntegrityCheck, SyncBatch, Tier, TrackedTable, UserProfile,
 )
-from vault_review import audit_text
+from vault_review import audit_text, binary_files
 from vault_review.permissions import ADMIN, role_of
 
 
@@ -55,6 +55,23 @@ class DiffRecordSerializer(serializers.ModelSerializer):
     is_disputed = serializers.SerializerMethodField()
     times_seen = serializers.SerializerMethodField()
     changed_fields = serializers.SerializerMethodField()
+    old_value = serializers.SerializerMethodField()
+    new_value = serializers.SerializerMethodField()
+
+    def _binary_columns(self, obj):
+        # One schema lookup per table per request (a list page is usually one table).
+        cache = self.context.setdefault('_binary_columns', {})
+        name = obj.tracked_table.table_name
+        if name not in cache:
+            cache[name] = binary_files.binary_columns_of(name)
+        return cache[name]
+
+    def get_old_value(self, obj):
+        # Files are summarised (type, size, fingerprint); the file itself comes from the file endpoint.
+        return binary_files.summarise_row(obj.old_value, self._binary_columns(obj) if obj.old_value else None)
+
+    def get_new_value(self, obj):
+        return binary_files.summarise_row(obj.new_value, self._binary_columns(obj) if obj.new_value else None)
 
     def get_changed_fields(self, obj):
         """For a conflict: the columns whose value differs between the Vault and the upload. A column

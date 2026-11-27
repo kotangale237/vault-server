@@ -47,9 +47,30 @@ export const SORTS = [
 
 export const MAX_DISPLAY_LENGTH = 300;
 
+// A binary file in a column (a PDF, a photo...) arrives as a small summary: { __binary__, size, mime, kind, sha256 }.
+export const isBinary = (val) => Boolean(val && typeof val === 'object' && val.__binary__);
+
+export function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
+  const mb = kb / 1024;
+  return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`;
+}
+
+const FILE_LABELS = {
+  'application/pdf': 'PDF document',
+  'image/jpeg': 'JPEG image',
+  'image/png': 'PNG image',
+  'image/gif': 'GIF image',
+  'image/webp': 'WebP image',
+};
+export const fileLabel = (info) => FILE_LABELS[info.mime] ?? 'Binary file';
+
 // A value as text. Database JSON columns arrive as objects, which String() would turn into "[object Object]".
 export function asText(val) {
   if (val === null || val === undefined) return '';
+  if (isBinary(val)) return `${fileLabel(val)} · ${formatBytes(val.size)}`;
   if (typeof val === 'object') return JSON.stringify(val);
   return String(val);
 }

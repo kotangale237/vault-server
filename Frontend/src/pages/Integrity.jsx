@@ -5,6 +5,7 @@ import { useState } from 'react';
 
 import { useAuth } from '../api/auth';
 import client from '../api/client';
+import { parseDownloadFilename, saveBlob } from '../api/download';
 import { errorMessage } from '../api/errors';
 import { formatDateTime } from '../ui/format';
 import { INTEGRITY_STATUS } from '../ui/labels';
@@ -17,14 +18,6 @@ function CheckBadge({ status }) {
 }
 
 const errorText = (error) => errorMessage(error);
-
-function parseDownloadFilename(contentDisposition) {
-  if (!contentDisposition) return null;
-  const utf8Match = contentDisposition.match(/filename\*=UTF-8''([^;]+)/i);
-  if (utf8Match?.[1]) return decodeURIComponent(utf8Match[1]);
-  const plainMatch = contentDisposition.match(/filename="?([^"]+)"?/i);
-  return plainMatch?.[1] ?? null;
-}
 
 function Findings({ check }) {
   const tables = check.details?.tables_with_differences ?? [];
@@ -91,14 +84,7 @@ export default function Integrity() {
     try {
       const response = await client.post('sync-batches/export_baseline/', {}, { responseType: 'blob' });
       const filename = parseDownloadFilename(response.headers['content-disposition']) ?? 'fusion_export.sql';
-      const blobUrl = window.URL.createObjectURL(new Blob([response.data], { type: 'application/sql' }));
-      const link = document.createElement('a');
-      link.href = blobUrl;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.URL.revokeObjectURL(blobUrl);
+      saveBlob(new Blob([response.data], { type: 'application/sql' }), filename);
       notifications.show({ title: 'Baseline exported', message: `${filename} downloaded.`, color: 'green' });
     } catch (error) {
       notifications.show({ title: 'Export failed', message: errorMessage(error, 'Could not export baseline.'), color: 'red' });

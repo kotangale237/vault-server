@@ -1,4 +1,5 @@
 import logging
+import re
 from datetime import date
 
 from django.contrib.auth import get_user_model, password_validation
@@ -7,7 +8,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import connection, transaction
 from django.db.models import Count, Exists, OuterRef, Q, TextField
 from django.db.models.functions import Cast
-from django.http import FileResponse
+from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.dateparse import parse_date
@@ -19,7 +20,7 @@ from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from vault_review import audit_text, decision_memory, integrity, pipeline, upload_checks, upload_gate
+from vault_review import audit_text, binary_files, decision_memory, integrity, pipeline, upload_checks, upload_gate
 from vault_review.permissions import ADMIN_ONLY, VOTERS, role_of
 from vault_review.models import (
     AuditLogEntry, DiffRecord, DiffRecordDecision, DiffSighting, IntegrityCheck, SyncBatch, Tier, TrackedTable,
@@ -681,6 +682,43 @@ class DiffRecordViewSet(viewsets.ReadOnlyModelViewSet):
 
         diff_record = self.get_queryset().get(pk=diff_record.pk)
         return Response({**DiffRecordSerializer(diff_record).data, 'vote_outcome': outcome})
+
+    @action(detail=True, methods=['get'])
+    def file(self, request, pk=None):
+        """One binary file (PDF, photo, signature...) from a difference, for viewing or downloading.
+
+        ?side=old|new&column=<name>[&download=1]. The type is decided from the file's own bytes, and only
+        types a browser can show safely are ever served inline; the rest are always a download. A download
+        is recorded in the audit log, since these files can hold personal data."""
+        record = get_object_or_404(DiffRecord.objects.select_related('tracked_table', 'batch'), pk=pk)
+        side, column = request.query_params.get('side'), request.query_params.get('column', '')
+        if side not in ('old', 'new'):
+            return Response({'error': 'side must be "old" or "new".'}, status=400)
+        row = (record.old_value if side == 'old' else record.new_value) or {}
+        if column not in binary_files.binary_columns_of(record.tracked_table.table_name):
+            return Response({'error': f'"{column}" is not a file column of this table.'}, status=400)
+        data = binary_files.from_hex(row.get(column))
+        if data is None:
+            return Response({'error': 'There is no file in that column for this change.'}, status=404)
+
+        info = binary_files.describe(data)
+        download = request.query_params.get('download') in ('1', 'true')
+        previewable = info['kind'] in ('pdf', 'image')
+        key = '_'.join(str(v) for v in (record.natural_key or {}).values())
+        stem = re.sub(r'[^A-Za-z0-9._-]+', '_', f'{record.tracked_table.table_name}-{key}-{column}-{side}')[:120]
+        filename = f"{stem}.{binary_files.EXTENSIONS.get(info['mime'], 'bin')}"
+
+        if download:
+            AuditLogEntry.objects.create(
+                actor=request.user, action='diff_record_file_downloaded', batch=record.batch, diff_record=record,
+                details={'column': column, 'side': side, 'size': info['size'], 'sha256': info['sha256']},
+            )
+        response = HttpResponse(data, content_type=info['mime'])
+        response['Content-Disposition'] = f'{"inline" if previewable and not download else "attachment"}; filename="{filename}"'
+        response['X-Content-Type-Options'] = 'nosniff'
+        response['Content-Security-Policy'] = "default-src 'none'; sandbox"
+        response['Cache-Control'] = 'private, no-store'
+        return response
 
     # Voting is open to reviewers as well as admins; auditors only look.
     action_roles = {'resolve': VOTERS, 'bulk_approve_new': VOTERS, 'bulk_decide': VOTERS, 'reopen': VOTERS}

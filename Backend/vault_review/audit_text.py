@@ -93,6 +93,9 @@ def describe(entry):
         ) if d.get(k)]
         return f'chose {label} for {d.get("handled", 0)} {kind} rows at once'.replace('  ', ' ') + (
             f': {", ".join(parts)}' if parts else '')
+    if action == 'diff_record_file_downloaded':
+        side = 'baseline' if d.get('side') == 'old' else 'uploaded'
+        return f'downloaded the {side} file in column {d.get("column")} of {_row(entry)} ({_clip(str(d.get("sha256", ""))[:8], 8)})'
     if action == 'diff_record_out_of_date':
         return f'could not apply {_row(entry)}: the baseline changed after it was reviewed ({_clip(d.get("reason", ""), 100)})'
     if action == 'diff_record_reopened':

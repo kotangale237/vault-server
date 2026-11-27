@@ -7,12 +7,20 @@ import { useAuth } from '../../api/auth';
 import client from '../../api/client';
 import { errorMessage } from '../../api/errors';
 import { formatDateTime } from '../../ui/format';
-import { asText, cellStyle, DECISION_LABELS, keyText, resolutionActions } from './shared';
+import FileValue from './FileValue';
+import { asText, cellStyle, DECISION_LABELS, isBinary, keyText, resolutionActions } from './shared';
 import ValueText from './ValueText';
 
 const fixedTable = { tableLayout: 'fixed', width: '100%' };
 
-function FieldList({ value }) {
+// One value in the window: a file gets a viewer, anything else is text.
+function Value({ record, side, field, value, ...textProps }) {
+  if (isBinary(value)) return <FileValue recordId={record.id} side={side} column={field} info={value} />;
+  return <ValueText value={value} expandable {...textProps} />;
+}
+
+function FieldList({ record, side }) {
+  const value = side === 'old' ? record.old_value : record.new_value;
   if (!value) return <Text c="dimmed" size="sm">(none)</Text>;
   return (
     <Table withTableBorder verticalSpacing={4} style={fixedTable}>
@@ -20,7 +28,7 @@ function FieldList({ value }) {
         {Object.entries(value).map(([field, val]) => (
           <Table.Tr key={field}>
             <Table.Td w={180}><Text size="sm" fw={600} style={cellStyle}>{field}</Text></Table.Td>
-            <Table.Td><ValueText value={val} expandable /></Table.Td>
+            <Table.Td><Value record={record} side={side} field={field} value={val} /></Table.Td>
           </Table.Tr>
         ))}
       </Table.Tbody>
@@ -48,8 +56,15 @@ function ConflictComparison({ record }) {
           return (
             <Table.Tr key={field} bg={changed ? 'yellow.0' : undefined}>
               <Table.Td><Text size="sm" fw={600} style={cellStyle}>{field}</Text></Table.Td>
-              <Table.Td><ValueText value={oldValue?.[field]} expandable c={changed ? 'red' : undefined} /></Table.Td>
-              <Table.Td><ValueText value={newValue?.[field]} expandable c={changed ? 'green' : undefined} fw={changed ? 700 : 400} /></Table.Td>
+              <Table.Td><Value record={record} side="old" field={field} value={oldValue?.[field]} c={changed ? 'red' : undefined} /></Table.Td>
+              <Table.Td>
+                <Value record={record} side="new" field={field} value={newValue?.[field]} c={changed ? 'green' : undefined} fw={changed ? 700 : 400} />
+                {isBinary(oldValue?.[field]) && isBinary(newValue?.[field]) && (
+                  <Badge mt={6} variant="light" color={changed ? 'red' : 'green'}>
+                    {changed ? 'Different from the baseline' : 'Identical to the baseline'}
+                  </Badge>
+                )}
+              </Table.Td>
             </Table.Tr>
           );
         })}
@@ -122,7 +137,7 @@ function ReviewBody({ record, onResolved, currentUsername }) {
       {shown.change_type === 'conflict' ? (
         <ConflictComparison record={shown} />
       ) : (
-        <FieldList value={shown.change_type === 'missing' ? shown.old_value : shown.new_value} />
+        <FieldList record={shown} side={shown.change_type === 'missing' ? 'old' : 'new'} />
       )}
 
       <Text fw={600} size="sm" mt="md" mb={4}>Approval required: {Math.max(0, (shown.decisions ?? []).length)} of 2 people have decided</Text>
@@ -192,6 +207,7 @@ function useArrowKeys(opened, nav) {
       if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       const tag = event.target?.tagName;
       if (tag === 'TEXTAREA' || tag === 'INPUT') return;
+      if (document.querySelector('[data-file-preview]')) return; // a file is open on top; leave the keys to it
       if (event.key === 'ArrowRight' && nav.hasNext) { event.preventDefault(); nav.go(1); }
       if (event.key === 'ArrowLeft' && nav.hasPrev) { event.preventDefault(); nav.go(-1); }
     };
