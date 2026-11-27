@@ -47,10 +47,12 @@ class InspectUploadTests(SimpleTestCase):
         return str(ctx.exception)
 
     def test_accepts_a_plain_dump_and_returns_its_fingerprint(self):
-        digest = inspect_upload(upload_file(GOOD_DUMP))
+        info = inspect_upload(upload_file(GOOD_DUMP))
+        self.assertEqual((info.format, info.archive), ('plain', None))
+        digest = info.sha256
         self.assertEqual(len(digest), 64)
-        self.assertEqual(digest, inspect_upload(upload_file(GOOD_DUMP)))
-        self.assertNotEqual(digest, inspect_upload(upload_file(GOOD_DUMP + '-- changed\n')))
+        self.assertEqual(digest, inspect_upload(upload_file(GOOD_DUMP)).sha256)
+        self.assertNotEqual(digest, inspect_upload(upload_file(GOOD_DUMP + '-- changed\n')).sha256)
 
     def test_empty_file(self):
         self.assertIn('empty', self.reject(b''))
@@ -64,8 +66,9 @@ class InspectUploadTests(SimpleTestCase):
     def test_zip_or_office_file(self):
         self.assertIn('zip', self.reject(b'PK\x03\x04' + b'x' * 50))
 
-    def test_custom_format_dump(self):
-        self.assertIn('custom-format', self.reject(b'PGDMP\x01\x0e' + b'x' * 50))
+    def test_a_file_that_claims_to_be_an_archive_but_is_not_readable(self):
+        # Real archives are accepted (see test_archives.py); this one has the right first bytes and nothing else.
+        self.assertIn('archive', self.reject(b'PGDMP\x01\x0e' + b'x' * 50))
 
     def test_binary_file(self):
         self.assertIn('binary', self.reject(b'abc\x00\x01\x02def' * 20))

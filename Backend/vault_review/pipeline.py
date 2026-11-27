@@ -20,7 +20,7 @@ from django.db import close_old_connections, transaction
 from django.utils import timezone
 from psycopg2 import sql
 
-from . import decision_memory, integrity
+from . import decision_memory, dump_formats, integrity
 from .dump_safety import validate_dump_file
 from .models import AuditLogEntry, DiffRecord, SyncBatch, TrackedTable
 
@@ -155,8 +155,12 @@ def drop_database(db_name, attempts=3):
 
 
 def restore_dump(db_name, dump_file_path):
-    # Every restore goes through here, so this is the one place that must
-    # refuse a dump carrying psql meta-commands (\! shell, \c, \i, ...).
+    """Load a dump into `db_name` and report any errors. Both formats the Vault accepts go through
+    here (see dump_formats.py): plain SQL via psql, PostgreSQL archives (*.dump) via pg_restore."""
+    if dump_formats.detect_file(dump_file_path) in dump_formats.ARCHIVE_FORMATS:
+        return _restore_archive(db_name, dump_file_path)
+    # A plain file is a script psql will run, so this is the one place that must
+    # refuse one carrying psql meta-commands (\! shell, \c, \i, ...).
     validate_dump_file(dump_file_path)
     creds = _db_creds()
     _, stderr = _run_capture([
@@ -164,6 +168,26 @@ def restore_dump(db_name, dump_file_path):
         '-d', db_name, '-v', 'ON_ERROR_STOP=0', '-f', str(dump_file_path),
     ])
     return classify_restore_errors(stderr)
+
+
+def _restore_archive(db_name, archive_path):
+    """pg_restore an archive. Unlike a plain file, an archive is not a script: pg_restore sends its
+    SQL straight to the server, so there are no psql meta-commands to worry about. The contents
+    list is read first, which also refuses a file that is not an archive at all."""
+    dump_formats.list_archive(archive_path)
+    creds = _db_creds()
+    env = {**os.environ, 'PGPASSWORD': creds['password']}
+    result = subprocess.run(
+        ['pg_restore', '--no-owner', '--no-privileges', '--no-tablespaces',
+         '-h', creds['host'], '-p', str(creds['port']), '-U', creds['user'], '-d', db_name, str(archive_path)],
+        env=env, capture_output=True, text=True, errors='replace',
+    )
+    # Exit code 1 with "errors ignored on restore" means it carried on past some errors (reported
+    # below); anything else is a failure to restore at all.
+    carried_on = result.returncode == 1 and 'errors ignored on restore' in result.stderr
+    if result.returncode != 0 and not carried_on:
+        raise RuntimeError(f'pg_restore failed (exit {result.returncode}): {result.stderr[-4000:]}')
+    return classify_restore_errors(result.stderr)
 
 
 def baseline_is_empty():

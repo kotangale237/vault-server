@@ -160,6 +160,17 @@ def build_report(batch, staging_conn, baseline_conn, table_stats, restore_report
             'items': restore_report.get('unexpected', [])[:5],
         })
 
+    # 5a. An archive names the database it came from. A different one than last time is the
+    #     "wrong file" mistake that otherwise looks plausible.
+    source = (batch.preflight or {}).get('source') or {}
+    previous_source = previous_report.get('source') or {}
+    if source.get('database') and previous_source.get('database') and source['database'] != previous_source['database']:
+        warnings.append({
+            'code': 'different_database',
+            'message': f"This archive came from the database \"{source['database']}\", but the last upload came from "
+                       f"\"{previous_source['database']}\".",
+        })
+
     # 5. Things noticed when the file was uploaded (repeat file, older dump).
     upload_warnings = (batch.preflight or {}).get('upload_warnings', [])
     warnings.extend(upload_warnings)
@@ -191,6 +202,7 @@ def build_report(batch, staging_conn, baseline_conn, table_stats, restore_report
         'schema_drift': drift,
         'restore_errors': {k: restore_report.get(k) for k in ('total', 'ignored', 'unexpected_count')},
         'upload_warnings': upload_warnings,
+        'source': source or None,
         'top_tables': [
             {'table': name, 'baseline_rows': s['baseline_rows'], 'dump_rows': s['dump_rows'], **s['fresh']}
             for name, s in ranked if any(s['fresh'].values())

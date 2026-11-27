@@ -169,7 +169,7 @@ class SyncBatchViewSet(viewsets.ReadOnlyModelViewSet):
         checked, error = _check_uploaded_file(request)
         if error:
             return error
-        uploaded_file, sha256, dump_date = checked
+        uploaded_file, info, dump_date, typed_date = checked
 
         with transaction.atomic():
             _serialize_uploads()
@@ -182,15 +182,21 @@ class SyncBatchViewSet(viewsets.ReadOnlyModelViewSet):
                 source_filename=uploaded_file.name,
                 dump_file=uploaded_file,
                 uploaded_by=request.user,
-                file_sha256=sha256,
+                file_sha256=info.sha256,
                 dump_date=dump_date,
-                preflight={'upload_warnings': _upload_warnings(sha256, dump_date)},
+                preflight={
+                    'upload_warnings': _upload_warnings(info, dump_date, typed_date),
+                    'source': _source_summary(info),
+                },
             )
             AuditLogEntry.objects.create(
                 actor=request.user,
                 action='sync_batch_uploaded',
                 batch=batch,
-                details={'filename': uploaded_file.name, 'sha256': sha256, 'dump_date': str(dump_date or '')},
+                details={
+                    'filename': uploaded_file.name, 'sha256': info.sha256, 'dump_date': str(dump_date or ''),
+                    'format': info.format,
+                },
             )
         pipeline.start_batch_processing(batch.id)  # after the commit, so the worker can see the row
         return Response(SyncBatchSerializer(batch).data, status=201)
@@ -207,7 +213,7 @@ class SyncBatchViewSet(viewsets.ReadOnlyModelViewSet):
         checked, error = _check_uploaded_file(request)
         if error:
             return error
-        uploaded_file, sha256, dump_date = checked
+        uploaded_file, info, dump_date, typed_date = checked
 
         with transaction.atomic():
             _serialize_uploads()
@@ -220,14 +226,18 @@ class SyncBatchViewSet(viewsets.ReadOnlyModelViewSet):
                 source_filename=uploaded_file.name,
                 dump_file=uploaded_file,
                 uploaded_by=request.user,
-                file_sha256=sha256,
+                file_sha256=info.sha256,
                 dump_date=dump_date,
+                preflight={'source': _source_summary(info)},
             )
             AuditLogEntry.objects.create(
                 actor=request.user,
                 action='baseline_seed_uploaded',
                 batch=batch,
-                details={'filename': uploaded_file.name, 'sha256': sha256, 'dump_date': str(dump_date or '')},
+                details={
+                    'filename': uploaded_file.name, 'sha256': info.sha256, 'dump_date': str(dump_date or ''),
+                    'format': info.format,
+                },
             )
         pipeline.start_baseline_seed(batch.id)
         return Response(SyncBatchSerializer(batch).data, status=201)
@@ -321,31 +331,40 @@ def _busy_batch(include_waiting):
 
 
 def _check_uploaded_file(request):
-    """Validate the file and dump date. Returns ((file, sha256, date), None) or (None, error response)."""
+    """Validate the file and any date typed with it.
+
+    Returns ((file, info, dump_date, typed_date), None) or (None, error response). `dump_date` is the
+    date typed in if there is one, otherwise the date stored inside an archive."""
     uploaded_file = request.FILES.get('file')
     if not uploaded_file:
         return None, Response({'error': 'file is required'}, status=400)
-    dump_date = None
+    typed_date = None
     raw_date = request.data.get('dump_date')
     if raw_date:
         try:
-            dump_date = date.fromisoformat(str(raw_date))
+            typed_date = date.fromisoformat(str(raw_date))
         except ValueError:
             return None, Response({'error': 'The dump date must look like 2026-11-26.'}, status=400)
-        if dump_date > timezone.localdate():
+        if typed_date > timezone.localdate():
             return None, Response({'error': 'The dump date cannot be in the future.'}, status=400)
     try:
-        sha256 = upload_checks.inspect_upload(uploaded_file)
+        info = upload_checks.inspect_upload(uploaded_file)
     except upload_checks.UploadRejected as exc:
         return None, Response({'error': str(exc)}, status=400)
-    return (uploaded_file, sha256, dump_date), None
+    archive_date = info.archive.created_at.date() if info.archive and info.archive.created_at else None
+    return (uploaded_file, info, typed_date or archive_date, typed_date), None
 
 
-def _upload_warnings(sha256, dump_date):
-    """Things worth a second look that only need the file's fingerprint and date."""
+def _source_summary(info):
+    """What the file says about itself (archives record their database, time and versions)."""
+    return info.archive.as_dict() if info.archive else {'format': info.format}
+
+
+def _upload_warnings(info, dump_date, typed_date):
+    """Things worth a second look that only need the file's fingerprint and dates."""
     warnings = []
     repeat = (
-        SyncBatch.objects.filter(file_sha256=sha256).exclude(status=SyncBatch.STATUS_FAILED)
+        SyncBatch.objects.filter(file_sha256=info.sha256).exclude(status=SyncBatch.STATUS_FAILED)
         .order_by('-uploaded_at').first()
     )
     if repeat:
@@ -363,6 +382,13 @@ def _upload_warnings(sha256, dump_date):
             'code': 'older_dump',
             'message': f'This dump is dated {dump_date:%d %b %Y}, which is older than the last upload '
                        f'({last.dump_date:%d %b %Y}). Old values would look like new changes.',
+        })
+    archive_date = info.archive.created_at.date() if info.archive and info.archive.created_at else None
+    if typed_date and archive_date and abs((typed_date - archive_date).days) > 1:
+        warnings.append({
+            'code': 'dump_date_mismatch',
+            'message': f'The date entered ({typed_date:%d %b %Y}) is different from the date stored inside the file '
+                       f'({archive_date:%d %b %Y}). Check that this is the file you meant.',
         })
     return warnings
 
