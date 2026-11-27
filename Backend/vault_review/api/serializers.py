@@ -54,6 +54,16 @@ class DiffRecordSerializer(serializers.ModelSerializer):
     decisions = DiffRecordDecisionSerializer(many=True, read_only=True)
     is_disputed = serializers.SerializerMethodField()
     times_seen = serializers.SerializerMethodField()
+    changed_fields = serializers.SerializerMethodField()
+
+    def get_changed_fields(self, obj):
+        """For a conflict: the columns whose value differs between the Vault and the upload. A column
+        missing on one side and null on the other is not a difference."""
+        if obj.change_type != 'conflict':
+            return []
+        old, new = obj.old_value or {}, obj.new_value or {}
+        columns = list(new) + [c for c in old if c not in new]
+        return [c for c in columns if old.get(c) != new.get(c)]
 
     def get_tracked_table_name(self, obj):
         return obj.tracked_table.display_name or obj.tracked_table.table_name
@@ -73,7 +83,7 @@ class DiffRecordSerializer(serializers.ModelSerializer):
             'id', 'batch', 'batch_filename', 'tracked_table', 'tracked_table_name', 'tier_at_diff_time',
             'natural_key', 'change_type', 'old_value', 'new_value', 'status',
             'resolved_by', 'resolved_at', 'resolution_note', 'created_at',
-            'decisions', 'is_disputed', 'times_seen',
+            'decisions', 'is_disputed', 'times_seen', 'changed_fields',
         ]
         read_only_fields = [
             'batch', 'tracked_table', 'tier_at_diff_time', 'natural_key',

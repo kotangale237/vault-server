@@ -26,6 +26,7 @@ CATEGORIES = {
 ALERT_ACTIONS = {
     'integrity_check_tampered', 'integrity_check_error', 'batch_held_for_confirmation',
     'diff_record_vote_rejected_breach', 'diff_record_rejected_breach', 'batch_withdrawn',
+    'diff_records_bulk_voted_rejected_breach',
     'admin_password_reset_by_command', 'diff_record_out_of_date',
 }
 
@@ -83,6 +84,15 @@ def describe(entry):
             ('disputed', 'disputed'), ('skipped', 'skipped'),
         ) if d.get(k)]
         return 'chose Accept for all new rows' + (f': {", ".join(parts)}' if parts else '')
+    if action.startswith('diff_records_bulk_voted_') and action != 'diff_records_bulk_voted_accept_new':
+        label = DECISION_LABELS.get(d.get('decision'), d.get('decision') or 'a decision')
+        kind = {'new': 'new', 'conflict': 'conflicting', 'missing': 'missing'}.get(d.get('change_type'), '')
+        parts = [f'{d.get(k)} {text}' for k, text in (
+            ('applied', 'applied'), ('awaiting_second', 'waiting for a second person'),
+            ('disputed', 'disputed'), ('out_of_date', 'out of date'), ('skipped', 'skipped'),
+        ) if d.get(k)]
+        return f'chose {label} for {d.get("handled", 0)} {kind} rows at once'.replace('  ', ' ') + (
+            f': {", ".join(parts)}' if parts else '')
     if action == 'diff_record_out_of_date':
         return f'could not apply {_row(entry)}: the baseline changed after it was reviewed ({_clip(d.get("reason", ""), 100)})'
     if action == 'diff_record_reopened':

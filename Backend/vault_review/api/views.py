@@ -5,7 +5,7 @@ from django.contrib.auth import get_user_model, password_validation
 from django.contrib.auth.validators import UnicodeUsernameValidator
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import connection, transaction
-from django.db.models import Count, Q, TextField
+from django.db.models import Count, Exists, OuterRef, Q, TextField
 from django.db.models.functions import Cast
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404
@@ -513,23 +513,90 @@ class DiffRecordPagination(PageNumberPagination):
     max_page_size = 200
 
 
+# The decisions that mean "this change has been dealt with" -- the history view's contents.
+DECIDED_STATUSES = (
+    DiffRecord.STATUS_ACCEPTED, DiffRecord.STATUS_REJECTED_BREACH, DiffRecord.STATUS_RETAINED, DiffRecord.STATUS_REMOVED,
+)
+
+# What a person may choose, by kind of change. Used to check a bulk decision makes sense.
+DECISIONS_FOR = {
+    DiffRecord.CHANGE_NEW: {DiffRecord.STATUS_ACCEPTED, DiffRecord.STATUS_REJECTED_BREACH},
+    DiffRecord.CHANGE_CONFLICT: {DiffRecord.STATUS_ACCEPTED, DiffRecord.STATUS_REJECTED_BREACH},
+    DiffRecord.CHANGE_MISSING: {DiffRecord.STATUS_RETAINED, DiffRecord.STATUS_REMOVED},
+}
+
+RECORD_ORDERINGS = {
+    'newest': ('-created_at', '-id'),
+    'oldest': ('created_at', 'id'),
+    'key': ('natural_key', 'id'),
+    'recent_decision': ('-resolved_at', '-id'),
+}
+
+BULK_DEFAULT_CHUNK = 200
+BULK_MAX_CHUNK = 1000
+
+
+def filter_records(queryset, params, user):
+    """The filters the Review Changes screen offers, shared by the list and by bulk decisions so that
+    "decide all of these" always means exactly the rows the person is looking at.
+
+    batch / tier / change_type / tracked_table: exact match.
+    status: one status, a comma-separated list, or "decided" (everything a person has settled).
+    search: text found in the row's key or values.
+    review: undecided_by_me | waiting_for_me (someone else decided, I have not) | disputed.
+    """
+    for param, field in (
+        ('batch', 'batch_id'), ('tier', 'tier_at_diff_time'),
+        ('change_type', 'change_type'), ('tracked_table', 'tracked_table_id'),
+    ):
+        value = params.get(param)
+        if value:
+            queryset = queryset.filter(**{field: value})
+
+    status = params.get('status')
+    if status == 'decided':
+        queryset = queryset.filter(status__in=DECIDED_STATUSES)
+    elif status:
+        queryset = queryset.filter(status__in=[s for s in status.split(',') if s])
+
+    search = (params.get('search') or '').strip()
+    if search:
+        queryset = queryset.annotate(
+            _key_text=Cast('natural_key', TextField()),
+            _old_text=Cast('old_value', TextField()),
+            _new_text=Cast('new_value', TextField()),
+        ).filter(Q(_key_text__icontains=search) | Q(_old_text__icontains=search) | Q(_new_text__icontains=search))
+
+    review = params.get('review')
+    if review:
+        mine = Exists(DiffRecordDecision.objects.filter(diff_record=OuterRef('pk'), actor=user))
+        if review == 'undecided_by_me':
+            queryset = queryset.filter(~mine)
+        elif review == 'waiting_for_me':
+            others = Exists(DiffRecordDecision.objects.filter(diff_record=OuterRef('pk')).exclude(actor=user))
+            queryset = queryset.filter(others, ~mine)
+        elif review == 'disputed':
+            disagrees = Exists(
+                DiffRecordDecision.objects.filter(diff_record=OuterRef('diff_record_id'))
+                .exclude(decision=OuterRef('decision')),
+            )
+            queryset = queryset.filter(Exists(
+                DiffRecordDecision.objects.filter(diff_record=OuterRef('pk')).filter(disagrees),
+            ))
+    return queryset
+
+
 class DiffRecordViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = DiffRecordSerializer
     pagination_class = DiffRecordPagination
 
     def get_queryset(self):
+        params = self.request.query_params
         queryset = DiffRecord.objects.select_related('tracked_table', 'resolved_by', 'batch') \
             .prefetch_related('decisions__actor') \
-            .annotate(times_seen=Count('sightings', distinct=True)) \
-            .order_by('-created_at', '-id')
-        for param, field in (
-            ('batch', 'batch_id'), ('tier', 'tier_at_diff_time'), ('status', 'status'),
-            ('change_type', 'change_type'), ('tracked_table', 'tracked_table_id'),
-        ):
-            value = self.request.query_params.get(param)
-            if value:
-                queryset = queryset.filter(**{field: value})
-        return queryset
+            .annotate(times_seen=Count('sightings', distinct=True))
+        queryset = filter_records(queryset, params, self.request.user)
+        return queryset.order_by(*RECORD_ORDERINGS.get(params.get('ordering'), RECORD_ORDERINGS['newest']))
 
     @action(detail=False, methods=['get'])
     def counts(self, request):
@@ -616,7 +683,7 @@ class DiffRecordViewSet(viewsets.ReadOnlyModelViewSet):
         return Response({**DiffRecordSerializer(diff_record).data, 'vote_outcome': outcome})
 
     # Voting is open to reviewers as well as admins; auditors only look.
-    action_roles = {'resolve': VOTERS, 'bulk_approve_new': VOTERS, 'reopen': VOTERS}
+    action_roles = {'resolve': VOTERS, 'bulk_approve_new': VOTERS, 'bulk_decide': VOTERS, 'reopen': VOTERS}
 
     @action(detail=False, methods=['get'])
     def known(self, request):
@@ -652,28 +719,23 @@ class DiffRecordViewSet(viewsets.ReadOnlyModelViewSet):
             )
         return Response(DiffRecordSerializer(self.get_queryset().get(pk=record.pk)).data)
 
-    @action(detail=False, methods=['post'])
-    def bulk_approve_new(self, request):
-        """Cast this admin's Accept vote on every pending "new" row at once
-        (optionally scoped to one batch). Still subject to dual control --
-        a row only actually applies once a second person has also decided
-        Accept on it. Reserved for new rows only; conflicts and missing
-        rows always need individual review regardless of tier."""
-        queryset = self.get_queryset().filter(
-            change_type=DiffRecord.CHANGE_NEW,
-            status=DiffRecord.STATUS_PENDING,
-        ).exclude(
-            decisions__actor=request.user,
-            decisions__decision=DiffRecord.STATUS_ACCEPTED,
-        )
-        batch_id = request.data.get('batch')
-        if batch_id:
-            queryset = queryset.filter(batch_id=batch_id)
+    def _bulk_vote(self, request, queryset, decision, limit, audit_action, audit_details=None, batch_id=None):
+        """Cast this person's decision on each row of `queryset`, at most `limit` rows (None = all).
+        Still dual control: a row only applies once a second, different person made the same decision.
+
+        Rows this person already decided the same way are left out, and every row handled either leaves
+        the pending set or gains this person's decision, so calling again always makes progress.
+        `remaining` says how many rows are still left for another call."""
+        already_mine = Exists(DiffRecordDecision.objects.filter(
+            diff_record=OuterRef('pk'), actor=request.user, decision=decision,
+        ))
+        queryset = queryset.filter(status=DiffRecord.STATUS_PENDING).filter(~already_mine).order_by('id')
+        chosen = list(queryset[:limit] if limit else queryset)
 
         applied, awaiting_second, disputed, skipped, out_of_date, failed = 0, 0, 0, 0, 0, []
         with pipeline.baseline_connection() as conn:
-            for diff_record in queryset:
-                outcome, error = _cast_vote(diff_record, request.user, DiffRecord.STATUS_ACCEPTED, '', conn=conn)
+            for diff_record in chosen:
+                outcome, error = _cast_vote(diff_record, request.user, decision, '', conn=conn)
                 if outcome == 'error':
                     failed.append({'id': diff_record.id, 'error': error})
                 elif outcome == 'applied':
@@ -688,16 +750,53 @@ class DiffRecordViewSet(viewsets.ReadOnlyModelViewSet):
                     out_of_date += 1  # the baseline changed since it was found; withdrawn, not applied
 
         summary = {
-            'applied': applied, 'awaiting_second': awaiting_second, 'disputed': disputed,
+            'handled': len(chosen), 'applied': applied, 'awaiting_second': awaiting_second, 'disputed': disputed,
             'skipped': skipped, 'out_of_date': out_of_date, 'failed': failed,
         }
         AuditLogEntry.objects.create(
-            actor=request.user,
-            action='diff_records_bulk_voted_accept_new',
-            batch_id=batch_id or None,
-            details=summary,
+            actor=request.user, action=audit_action, batch_id=batch_id or None,
+            details={**summary, **(audit_details or {})},
         )
-        return Response(summary)
+        summary['remaining'] = queryset.count() if limit else 0
+        return summary
+
+    @action(detail=False, methods=['post'])
+    def bulk_approve_new(self, request):
+        """Cast this person's Accept decision on every pending "new" row at once (optionally scoped to
+        one batch). Kept for older callers; bulk_decide is the general form."""
+        queryset = self.get_queryset().filter(change_type=DiffRecord.CHANGE_NEW)
+        batch_id = request.data.get('batch')
+        if batch_id:
+            queryset = queryset.filter(batch_id=batch_id)
+        return Response(self._bulk_vote(
+            request, queryset, DiffRecord.STATUS_ACCEPTED, None, 'diff_records_bulk_voted_accept_new',
+            batch_id=batch_id,
+        ))
+
+    @action(detail=False, methods=['post'])
+    def bulk_decide(self, request):
+        """Make the same decision on many pending rows -- exactly the rows the current filters match
+        (tier, table, search, ...), one kind of change at a time. Works in chunks (`limit`, default
+        200) so one request never runs long; the response's `remaining` says whether to call again."""
+        change_type = request.query_params.get('change_type')
+        decision = request.data.get('decision')
+        if change_type not in DECISIONS_FOR:
+            return Response({'error': 'Say which kind of change to decide: new, conflict or missing.'}, status=400)
+        if decision not in DECISIONS_FOR[change_type]:
+            return Response({'error': f'"{decision}" is not a decision that applies to {change_type} changes.'}, status=400)
+        try:
+            limit = max(1, min(int(request.data.get('limit') or BULK_DEFAULT_CHUNK), BULK_MAX_CHUNK))
+        except (TypeError, ValueError):
+            return Response({'error': 'limit must be a number.'}, status=400)
+
+        queryset = filter_records(DiffRecord.objects.all(), request.query_params, request.user)
+        details = {
+            'decision': decision, 'change_type': change_type,
+            'filters': {k: v for k, v in request.query_params.items() if k in ('tier', 'tracked_table', 'search', 'review')},
+        }
+        return Response(self._bulk_vote(
+            request, queryset, decision, limit, f'diff_records_bulk_voted_{decision}', details,
+        ))
 
 
 class IntegrityCheckViewSet(viewsets.ReadOnlyModelViewSet):

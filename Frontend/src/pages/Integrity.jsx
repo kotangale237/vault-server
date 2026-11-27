@@ -1,5 +1,7 @@
 import { Alert, Button, Code, Group, List, Table, Text, Title } from '@mantine/core';
+import { notifications } from '@mantine/notifications';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useState } from 'react';
 
 import { useAuth } from '../api/auth';
 import client from '../api/client';
@@ -15,6 +17,14 @@ function CheckBadge({ status }) {
 }
 
 const errorText = (error) => errorMessage(error);
+
+function parseDownloadFilename(contentDisposition) {
+  if (!contentDisposition) return null;
+  const utf8Match = contentDisposition.match(/filename\*=UTF-8''([^;]+)/i);
+  if (utf8Match?.[1]) return decodeURIComponent(utf8Match[1]);
+  const plainMatch = contentDisposition.match(/filename="?([^"]+)"?/i);
+  return plainMatch?.[1] ?? null;
+}
 
 function Findings({ check }) {
   const tables = check.details?.tables_with_differences ?? [];
@@ -48,6 +58,7 @@ export default function Integrity() {
   usePageTitle('Integrity');
   const queryClient = useQueryClient();
   const { isAdmin, canVote } = useAuth();
+  const [isExporting, setIsExporting] = useState(false);
 
   const { data: status } = useQuery({
     queryKey: ['integrity-status'],
@@ -75,6 +86,27 @@ export default function Integrity() {
     onSuccess: refresh,
   });
 
+  const exportBaseline = async () => {
+    setIsExporting(true);
+    try {
+      const response = await client.post('sync-batches/export_baseline/', {}, { responseType: 'blob' });
+      const filename = parseDownloadFilename(response.headers['content-disposition']) ?? 'fusion_export.sql';
+      const blobUrl = window.URL.createObjectURL(new Blob([response.data], { type: 'application/sql' }));
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(blobUrl);
+      notifications.show({ title: 'Baseline exported', message: `${filename} downloaded.`, color: 'green' });
+    } catch (error) {
+      notifications.show({ title: 'Export failed', message: errorMessage(error, 'Could not export baseline.'), color: 'red' });
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   const latest = status?.latest;
   const running = latest?.status === 'running';
   const needsLedger = isAdmin && status && !status.baseline_empty && !status.ledger_initialized;
@@ -83,16 +115,24 @@ export default function Integrity() {
     <>
       <Group justify="space-between" mb="md">
         <Title order={3}>Baseline Integrity</Title>
-        {status?.ledger_initialized && canVote && (
-          <Button onClick={() => verify.mutate()} loading={verify.isPending || running} disabled={running}>
-            Verify now
-          </Button>
-        )}
+        <Group gap="xs">
+          {isAdmin && !status?.baseline_empty && (
+            <Button variant="light" onClick={exportBaseline} loading={isExporting}>
+              Export baseline
+            </Button>
+          )}
+          {status?.ledger_initialized && canVote && (
+            <Button onClick={() => verify.mutate()} loading={verify.isPending || running} disabled={running}>
+              Verify now
+            </Button>
+          )}
+        </Group>
       </Group>
 
       <Text size="sm" c="dimmed" mb="md">
         Vault keeps a signed fingerprint of every baseline row, updated only when an approved change is applied.
         Verifying re-reads the baseline and flags anything that was added, edited or removed some other way.
+        Admins can also export the baseline as a SQL file.
       </Text>
 
       {status?.baseline_empty && (
