@@ -17,7 +17,7 @@ const NAV_ITEMS = [
   { path: '/review-changes', label: 'Review Changes', icon: ListChecks, badge: true },
   { path: '/categorize-tables', label: 'Categorize Tables', icon: Table },
   { path: '/known-differences', label: 'Known Differences', icon: Eye },
-  { path: '/integrity', label: 'Integrity', icon: ShieldCheck },
+  { path: '/integrity', label: 'Integrity', icon: ShieldCheck, adminOnly: true },
   { path: '/audit-log', label: 'Audit Log', icon: ClipboardText },
   { path: '/users', label: 'Users', icon: UsersThree, adminOnly: true },
 ];

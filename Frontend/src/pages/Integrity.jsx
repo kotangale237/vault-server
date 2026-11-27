@@ -4,7 +4,6 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 
-import { useAuth } from '../api/auth';
 import client from '../api/client';
 import { parseDownloadFilename, saveBlob } from '../api/download';
 import { errorMessage } from '../api/errors';
@@ -53,11 +52,11 @@ function Findings({ check }) {
 export default function Integrity() {
   usePageTitle('Integrity');
   const queryClient = useQueryClient();
-  const { isAdmin, canVote } = useAuth();
   const [isExporting, setIsExporting] = useState(false);
-  // Admins also get a read-only look at the baseline's data; where they are in it lives in the address.
+  // The page is admin only. Besides the checks there is a read-only look at the baseline's data; where you
+  // are in it lives in the address.
   const [params, setParams] = useSearchParams();
-  const tab = isAdmin && params.get('tab') === 'browse' ? 'browse' : 'checks';
+  const tab = params.get('tab') === 'browse' ? 'browse' : 'checks';
   const browsedTable = params.get('table');
 
   const { data: status } = useQuery({
@@ -102,14 +101,14 @@ export default function Integrity() {
 
   const latest = status?.latest;
   const running = latest?.status === 'running';
-  const needsLedger = isAdmin && status && !status.baseline_empty && !status.ledger_initialized;
+  const needsLedger = status && !status.baseline_empty && !status.ledger_initialized;
 
   const checksPanel = (
     <>
       <Text size="sm" c="dimmed" mb="md">
         Vault keeps a signed fingerprint of every baseline row, updated only when an approved change is applied.
         Verifying re-reads the baseline and flags anything that was added, edited or removed some other way.
-        Admins can also export the baseline as a SQL file.
+        You can also export the baseline as a SQL file.
       </Text>
 
       {status?.baseline_empty && (
@@ -179,12 +178,12 @@ export default function Integrity() {
       <Group justify="space-between" mb="md">
         <Title order={3}>Baseline Integrity</Title>
         <Group gap="xs">
-          {isAdmin && !status?.baseline_empty && (
+          {!status?.baseline_empty && (
             <Button variant="light" onClick={exportBaseline} loading={isExporting}>
               Export baseline
             </Button>
           )}
-          {status?.ledger_initialized && canVote && (
+          {status?.ledger_initialized && (
             <Button onClick={() => verify.mutate()} loading={verify.isPending || running} disabled={running}>
               Verify now
             </Button>
@@ -192,22 +191,20 @@ export default function Integrity() {
         </Group>
       </Group>
 
-      {isAdmin ? (
-        <Tabs value={tab} onChange={(value) => setParams(value === 'browse' ? { tab: 'browse' } : {})} keepMounted={false}>
-          <Tabs.List mb="md">
-            <Tabs.Tab value="checks">Integrity checks</Tabs.Tab>
-            <Tabs.Tab value="browse">Browse baseline</Tabs.Tab>
-          </Tabs.List>
-          <Tabs.Panel value="checks">{checksPanel}</Tabs.Panel>
-          <Tabs.Panel value="browse">
-            {browsedTable ? (
-              <BaselineRows key={browsedTable} table={browsedTable} onBack={() => setParams({ tab: 'browse' })} />
-            ) : (
-              <BaselineTables onOpen={(name) => setParams({ tab: 'browse', table: name })} />
-            )}
-          </Tabs.Panel>
-        </Tabs>
-      ) : checksPanel}
+      <Tabs value={tab} onChange={(value) => setParams(value === 'browse' ? { tab: 'browse' } : {})} keepMounted={false}>
+        <Tabs.List mb="md">
+          <Tabs.Tab value="checks">Integrity checks</Tabs.Tab>
+          <Tabs.Tab value="browse">Browse baseline</Tabs.Tab>
+        </Tabs.List>
+        <Tabs.Panel value="checks">{checksPanel}</Tabs.Panel>
+        <Tabs.Panel value="browse">
+          {browsedTable ? (
+            <BaselineRows key={browsedTable} table={browsedTable} onBack={() => setParams({ tab: 'browse' })} />
+          ) : (
+            <BaselineTables onOpen={(name) => setParams({ tab: 'browse', table: name })} />
+          )}
+        </Tabs.Panel>
+      </Tabs>
     </>
   );
 }

@@ -24,11 +24,15 @@ function attentionItems(data, { isAdmin, canVote }) {
   const { review, uploads, integrity } = data;
   const check = integrity.latest;
 
-  if (check?.status === 'tampered') {
-    items.push({
+  if (integrity.tampered) {
+    items.push(isAdmin ? {
       key: 'tampered', tone: 'bad', icon: ShieldWarning, to: '/integrity', cta: 'See what changed',
       title: 'The baseline no longer matches what Vault wrote',
       detail: 'Something changed it outside the review process. Treat it as a possible breach until explained.',
+    } : {
+      key: 'tampered', tone: 'bad', icon: ShieldWarning,
+      title: 'The baseline failed its latest integrity check',
+      detail: 'Please ask an administrator before approving further changes.',
     });
   }
   if (uploads.latest?.status === 'failed') {
@@ -52,7 +56,7 @@ function attentionItems(data, { isAdmin, canVote }) {
       detail: 'It looked unusual, so nothing from it reached review. New uploads are paused until it is confirmed or discarded.',
     });
   }
-  if (check?.status === 'error') {
+  if (isAdmin && check?.status === 'error') {
     items.push({
       key: 'check-error', tone: 'warn', icon: ShieldWarning, to: '/integrity', cta: 'Open integrity',
       title: 'The last integrity check could not run',
@@ -73,7 +77,7 @@ function attentionItems(data, { isAdmin, canVote }) {
       detail: 'Nobody has decided on these yet.',
     });
   }
-  if (integrity.ledger_initialized && canVote && daysSince(check?.finished_at) > STALE_CHECK_DAYS) {
+  if (isAdmin && integrity.ledger_initialized && daysSince(check?.finished_at) > STALE_CHECK_DAYS) {
     items.push({
       key: 'stale-check', tone: 'warn', icon: ShieldCheck, to: '/integrity', cta: 'Run a check',
       title: check ? `No integrity check for ${Math.floor(daysSince(check.finished_at))} days` : 'The baseline has never been verified',
@@ -117,12 +121,14 @@ function AttentionRow({ item }) {
           <Text size="sm" c="dimmed">{item.detail}</Text>
         </div>
       </Group>
-      <Button
-        component={Link} to={item.to} size="xs" variant="light" color={TONE_COLORS[item.tone]}
-        c={`${TONE_COLORS[item.tone]}.9`} style={{ flexShrink: 0 }}
-      >
-        {item.cta}
-      </Button>
+      {item.to && (
+        <Button
+          component={Link} to={item.to} size="xs" variant="light" color={TONE_COLORS[item.tone]}
+          c={`${TONE_COLORS[item.tone]}.9`} style={{ flexShrink: 0 }}
+        >
+          {item.cta}
+        </Button>
+      )}
     </Group>
   );
 }
@@ -200,7 +206,7 @@ export default function Dashboard() {
         )}
       </Card>
 
-      <SimpleGrid cols={{ base: 1, sm: 2, lg: 4 }}>
+      <SimpleGrid cols={{ base: 1, sm: 2, lg: isAdmin ? 4 : 3 }}>
         <Stat
           label="Pending changes" value={review.pending} icon={ListChecks} to="/review-changes"
           hint={review.by_tier.length > 0 ? review.by_tier.map((t) => `${t.tier}: ${t.count}`).join(' · ') : 'All caught up'}
@@ -231,32 +237,34 @@ export default function Dashboard() {
             <Text size="sm" c="dimmed">No uploads yet.</Text>
           )}
         </Card>
-        <Card withBorder padding="md" component={Link} to="/integrity" style={{ textDecoration: 'none', color: 'inherit' }}>
-          <Group justify="space-between" mb={4}>
-            <Text size="sm" c="dimmed" fw={600}>Baseline integrity</Text>
-            <ShieldCheck size={18} aria-hidden="true" color="var(--mantine-color-dimmed)" />
-          </Group>
-          {!integrity.ledger_initialized ? (
-            <>
-              <StatusBadge tone="warn">Not set up</StatusBadge>
-              <Text size="xs" c="dimmed" mt={6}>Vault is not yet watching for outside changes.</Text>
-            </>
-          ) : check ? (
-            <>
-              <StatusBadge tone={(INTEGRITY_STATUS[check.status] ?? { tone: 'neutral' }).tone}>
-                {(INTEGRITY_STATUS[check.status] ?? { label: check.status }).label}
-              </StatusBadge>
-              <Text size="xs" c="dimmed" mt={6} title={formatDateTime(check.finished_at ?? check.started_at)}>
-                Checked {timeAgo(check.finished_at ?? check.started_at)}
-              </Text>
-            </>
-          ) : (
-            <>
-              <StatusBadge tone="warn">Never checked</StatusBadge>
-              <Text size="xs" c="dimmed" mt={6}>Run a check to verify the baseline.</Text>
-            </>
-          )}
-        </Card>
+        {isAdmin && (
+          <Card withBorder padding="md" component={Link} to="/integrity" style={{ textDecoration: 'none', color: 'inherit' }}>
+            <Group justify="space-between" mb={4}>
+              <Text size="sm" c="dimmed" fw={600}>Baseline integrity</Text>
+              <ShieldCheck size={18} aria-hidden="true" color="var(--mantine-color-dimmed)" />
+            </Group>
+            {!integrity.ledger_initialized ? (
+              <>
+                <StatusBadge tone="warn">Not set up</StatusBadge>
+                <Text size="xs" c="dimmed" mt={6}>Vault is not yet watching for outside changes.</Text>
+              </>
+            ) : check ? (
+              <>
+                <StatusBadge tone={(INTEGRITY_STATUS[check.status] ?? { tone: 'neutral' }).tone}>
+                  {(INTEGRITY_STATUS[check.status] ?? { label: check.status }).label}
+                </StatusBadge>
+                <Text size="xs" c="dimmed" mt={6} title={formatDateTime(check.finished_at ?? check.started_at)}>
+                  Checked {timeAgo(check.finished_at ?? check.started_at)}
+                </Text>
+              </>
+            ) : (
+              <>
+                <StatusBadge tone="warn">Never checked</StatusBadge>
+                <Text size="xs" c="dimmed" mt={6}>Run a check to verify the baseline.</Text>
+              </>
+            )}
+          </Card>
+        )}
       </SimpleGrid>
 
       <Card withBorder padding="md" aria-labelledby="activity-title">

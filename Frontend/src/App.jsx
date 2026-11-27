@@ -25,6 +25,12 @@ function RequireAuth({ children }) {
   return children;
 }
 
+// Pages only admins may open; anyone else is sent back to the dashboard (the server refuses them as well).
+function AdminOnly({ children }) {
+  const { isAdmin } = useAuth();
+  return isAdmin ? children : <Navigate to="/dashboard" replace />;
+}
+
 export default function App() {
   return (
     <Suspense fallback={null}>
@@ -43,7 +49,7 @@ export default function App() {
           <Route path="/uploads" element={<Uploads />} />
           <Route path="/review-changes" element={<ReviewChanges />} />
           <Route path="/known-differences" element={<KnownDifferences />} />
-          <Route path="/integrity" element={<Integrity />} />
+          <Route path="/integrity" element={<AdminOnly><Integrity /></AdminOnly>} />
           <Route path="/audit-log" element={<AuditLog />} />
           <Route path="/users" element={<Users />} />
           <Route path="*" element={<Navigate to="/dashboard" replace />} />

@@ -56,7 +56,7 @@ class RoleAccessTests(TestCase):
     def test_all_roles_can_read(self):
         for user in (self.admin, self.reviewer, self.auditor):
             for url in ('/api/tiers/', '/api/tracked-tables/', '/api/sync-batches/', '/api/diff-records/',
-                        '/api/audit-log/', '/api/integrity/status/'):
+                        '/api/audit-log/'):
                 self.assertAllowed(user, 'get', url)
 
     # --- voting ---
@@ -88,12 +88,15 @@ class RoleAccessTests(TestCase):
 
     # --- integrity ---
 
-    def test_integrity_permissions(self):
-        self.assertDenied(self.auditor, 'post', '/api/integrity/verify/')
-        self.assertDenied(self.reviewer, 'post', '/api/integrity/initialize/')
-        self.assertDenied(self.auditor, 'post', '/api/integrity/initialize/')
+    def test_integrity_is_for_admins_only(self):
+        for user in (self.reviewer, self.auditor):
+            self.assertDenied(user, 'get', '/api/integrity/status/')
+            self.assertDenied(user, 'get', '/api/integrity/')
+            self.assertDenied(user, 'post', '/api/integrity/verify/')
+            self.assertDenied(user, 'post', '/api/integrity/initialize/')
+        self.assertEqual(self.status(self.admin, 'get', '/api/integrity/status/'), 200)
+        self.assertEqual(self.status(self.admin, 'get', '/api/integrity/'), 200)
         # allowed through the role check (then fails on its own rule: no ledger yet -> 400)
-        self.assertEqual(self.status(self.reviewer, 'post', '/api/integrity/verify/'), 400)
         self.assertEqual(self.status(self.admin, 'post', '/api/integrity/verify/'), 400)
 
     # --- users page ---

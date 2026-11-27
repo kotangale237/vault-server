@@ -836,9 +836,10 @@ class IntegrityCheckViewSet(viewsets.ReadOnlyModelViewSet):
 
     queryset = IntegrityCheck.objects.select_related('triggered_by')
     serializer_class = IntegrityCheckSerializer
-    # Anyone can read results and a reviewer may start a check; setting up the
-    # ledger (initialize) stays admin-only by default.
-    action_roles = {'verify': VOTERS}
+    # Admin only: the results, running a check and setting up the ledger. Everyone else is only told, on the
+    # dashboard, that a check found tampering (see dashboard()), without any detail.
+    read_roles = ADMIN_ONLY
+    write_roles = ADMIN_ONLY
 
     @action(detail=False, methods=['get'])
     def status(self, request):
@@ -1064,6 +1065,17 @@ def dashboard(request):
         known = DiffRecord.objects.filter(status__in=DiffRecord.KNOWN_STATUSES, id__in=seen).count()
 
     latest_check = IntegrityCheck.objects.first()
+    # Only admins see integrity detail. Everyone is told if the last check found tampering, because anyone
+    # deciding on changes should not carry on unaware that the baseline may have been altered.
+    integrity_summary = {'tampered': bool(latest_check and latest_check.status == IntegrityCheck.STATUS_TAMPERED)}
+    if role == ROLE_ADMIN:
+        integrity_summary.update({
+            'ledger_initialized': not integrity.ledger_is_empty(),
+            'latest': {
+                'status': latest_check.status, 'started_at': latest_check.started_at,
+                'finished_at': latest_check.finished_at,
+            } if latest_check else None,
+        })
     return Response({
         'role': role,
         'baseline_empty': pipeline.baseline_is_empty(),
@@ -1078,13 +1090,7 @@ def dashboard(request):
             } if latest_upload else None,
             'held': {'id': held.id, 'filename': held.source_filename} if held else None,
         },
-        'integrity': {
-            'ledger_initialized': not integrity.ledger_is_empty(),
-            'latest': {
-                'status': latest_check.status, 'started_at': latest_check.started_at,
-                'finished_at': latest_check.finished_at,
-            } if latest_check else None,
-        },
+        'integrity': integrity_summary,
         'voters': UserProfile.objects.filter(
             user__is_active=True, role__in=[ROLE_ADMIN, ROLE_REVIEWER],
         ).count(),

@@ -232,6 +232,19 @@ class DashboardTests(OverviewBase):
         self.rev2.save()
         self.assertEqual(self.dash()['voters'], 2)
 
+    def test_only_admins_get_integrity_detail_everyone_is_told_about_tampering(self):
+        IntegrityCheck.objects.create(status=IntegrityCheck.STATUS_OK, finished_at=timezone.now())
+        for user in (self.rev, self.aud):
+            self.assertEqual(self.dash(user)['integrity'], {'tampered': False})
+        self.assertEqual(self.dash()['integrity']['tampered'], False)
+        self.assertEqual(self.dash()['integrity']['latest']['status'], 'ok')
+
+        IntegrityCheck.objects.create(status=IntegrityCheck.STATUS_TAMPERED, finished_at=timezone.now())
+        for user in (self.rev, self.aud):
+            self.assertEqual(self.dash(user)['integrity'], {'tampered': True})  # no tables, no samples, nothing more
+        admin_view = self.dash()['integrity']
+        self.assertEqual((admin_view['tampered'], admin_view['latest']['status']), (True, 'tampered'))
+
     def test_empty_system_does_not_crash(self):
         SyncBatch.objects.all().delete()
         data = self.dash()
