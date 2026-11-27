@@ -4,10 +4,12 @@ from datetime import date
 from django.contrib.auth import get_user_model, password_validation
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import connection, transaction
-from django.db.models import Count
+from django.db.models import Count, Q, TextField
+from django.db.models.functions import Cast
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from django.utils.dateparse import parse_date
 from rest_framework import viewsets
 from rest_framework.authtoken.models import Token
 from rest_framework.decorators import action, api_view, permission_classes
@@ -16,10 +18,11 @@ from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from vault_review import decision_memory, integrity, pipeline, upload_checks, upload_gate
+from vault_review import audit_text, decision_memory, integrity, pipeline, upload_checks, upload_gate
 from vault_review.permissions import ADMIN_ONLY, VOTERS, role_of
 from vault_review.models import (
     AuditLogEntry, DiffRecord, DiffRecordDecision, DiffSighting, IntegrityCheck, SyncBatch, Tier, TrackedTable,
+    UserProfile,
 )
 
 from .serializers import (
@@ -33,6 +36,9 @@ from .serializers import (
 )
 
 logger = logging.getLogger(__name__)
+
+ROLE_ADMIN = UserProfile.ROLE_ADMIN
+ROLE_REVIEWER = UserProfile.ROLE_REVIEWER
 
 
 class TierViewSet(viewsets.ModelViewSet):
@@ -656,9 +662,117 @@ class IntegrityCheckViewSet(viewsets.ReadOnlyModelViewSet):
         return Response({'rows': rows}, status=201)
 
 
+class AuditLogPagination(PageNumberPagination):
+    page_size = 50
+    page_size_query_param = 'page_size'
+    max_page_size = 200
+
+
 class AuditLogEntryViewSet(viewsets.ReadOnlyModelViewSet):
-    queryset = AuditLogEntry.objects.select_related('actor', 'batch', 'diff_record')
+    """The audit log, newest first. Filters (all optional, all combinable):
+    category (uploads/review/integrity/users/settings), actor (username), alerts=1,
+    q (text search), date_from / date_to (YYYY-MM-DD)."""
+
     serializer_class = AuditLogEntrySerializer
+    pagination_class = AuditLogPagination
+
+    def get_queryset(self):
+        params = self.request.query_params
+        queryset = AuditLogEntry.objects.select_related(
+            'actor', 'actor__profile', 'batch', 'diff_record', 'diff_record__tracked_table',
+        ).order_by('-timestamp', '-id')
+
+        prefixes = audit_text.CATEGORIES.get(params.get('category', ''))
+        if prefixes:
+            condition = Q()
+            for prefix in prefixes:
+                condition |= Q(action__startswith=prefix)
+            queryset = queryset.filter(condition)
+        if params.get('actor'):
+            queryset = queryset.filter(actor__username=params['actor'])
+        if params.get('alerts') in ('1', 'true'):
+            queryset = queryset.filter(action__in=audit_text.ALERT_ACTIONS)
+        for name, lookup in (('date_from', 'timestamp__date__gte'), ('date_to', 'timestamp__date__lte')):
+            parsed = parse_date(params.get(name, ''))
+            if parsed:
+                queryset = queryset.filter(**{lookup: parsed})
+        term = params.get('q', '').strip()
+        if term:
+            queryset = queryset.annotate(details_text=Cast('details', TextField())).filter(
+                Q(action__icontains=term) | Q(actor__username__icontains=term)
+                | Q(actor__profile__full_name__icontains=term) | Q(batch__source_filename__icontains=term)
+                | Q(diff_record__tracked_table__table_name__icontains=term) | Q(details_text__icontains=term)
+            )
+        return queryset
+
+    @action(detail=False, methods=['get'])
+    def actors(self, request):
+        """Everyone who appears in the log, for the filter drop-down."""
+        names = (
+            AuditLogEntry.objects.exclude(actor__isnull=True)
+            .values_list('actor__username', flat=True).distinct().order_by('actor__username')
+        )
+        return Response(list(names))
+
+
+@api_view(['GET'])
+def dashboard(request):
+    """Everything the home screen needs, in one request."""
+    user = request.user
+    role = role_of(user)
+    can_vote = role in VOTERS
+    pending = DiffRecord.objects.filter(status=DiffRecord.STATUS_PENDING)
+
+    disputed = pending.annotate(
+        voter_count=Count('decisions', distinct=True), decision_variety=Count('decisions__decision', distinct=True),
+    ).filter(voter_count__gte=2, decision_variety__gt=1).count()
+    my_turn = waiting_for_me = 0
+    if can_vote:
+        not_voted_by_me = pending.exclude(decisions__actor=user)
+        my_turn = not_voted_by_me.filter(decisions__isnull=True).count()
+        # One colleague has already voted; it takes a second, different person to apply it.
+        waiting_for_me = not_voted_by_me.filter(decisions__isnull=False).distinct().count()
+    by_tier = [
+        {'tier': row['tier_at_diff_time'], 'count': row['count']}
+        for row in pending.values('tier_at_diff_time').annotate(count=Count('id')).order_by('-count')
+    ]
+
+    latest_upload = SyncBatch.objects.select_related('uploaded_by').first()
+    held = SyncBatch.objects.filter(status=SyncBatch.STATUS_AWAITING).first()
+    last_diffed = SyncBatch.objects.filter(
+        batch_type=SyncBatch.TYPE_DIFF, status=SyncBatch.STATUS_DIFFED,
+    ).order_by('-uploaded_at').first()
+    known = 0
+    if last_diffed:
+        seen = DiffSighting.objects.filter(batch=last_diffed).values('record_id')
+        known = DiffRecord.objects.filter(status__in=DiffRecord.KNOWN_STATUSES, id__in=seen).count()
+
+    latest_check = IntegrityCheck.objects.first()
+    return Response({
+        'role': role,
+        'baseline_empty': pipeline.baseline_is_empty(),
+        'review': {'pending': pending.count(), 'disputed': disputed, 'my_turn': my_turn,
+                   'waiting_for_me': waiting_for_me, 'by_tier': by_tier},
+        'known_differences': known,
+        'uploads': {
+            'latest': {
+                'id': latest_upload.id, 'filename': latest_upload.source_filename, 'status': latest_upload.status,
+                'uploaded_at': latest_upload.uploaded_at, 'uploaded_by': str(latest_upload.uploaded_by),
+                'diff_summary': latest_upload.diff_summary, 'error_message': latest_upload.error_message,
+            } if latest_upload else None,
+            'held': {'id': held.id, 'filename': held.source_filename} if held else None,
+        },
+        'integrity': {
+            'ledger_initialized': not integrity.ledger_is_empty(),
+            'latest': {
+                'status': latest_check.status, 'started_at': latest_check.started_at,
+                'finished_at': latest_check.finished_at,
+            } if latest_check else None,
+        },
+        'voters': UserProfile.objects.filter(
+            user__is_active=True, role__in=[ROLE_ADMIN, ROLE_REVIEWER],
+        ).count(),
+    })
 
 
 class UserViewSet(viewsets.ModelViewSet):

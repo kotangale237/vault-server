@@ -1,0 +1,30 @@
+/* Small global rules that Mantine's components don't cover. */
+
+/* "Skip to main content": invisible until a keyboard user tabs to it. */
+.skip-link {
+  position: absolute;
+  left: 8px;
+  top: -48px;
+  z-index: 1000;
+  padding: 8px 14px;
+  background: #fff;
+  color: #073c72;
+  border: 2px solid #0a63b5;
+  border-radius: 6px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.skip-link:focus {
+  top: 8px;
+}
+
+/* The main area receives focus when "skip" is used; don't draw a box around the whole page. */
+#main-content:focus {
+  outline: none;
+}
+
+/* Mantine's default "dimmed" grey is a little too pale to read comfortably (about 3.4:1 against white).
+   This is a darker grey that still reads as secondary text (about 6:1). */
+:root[data-mantine-color-scheme='light'] {
+  --mantine-color-dimmed: #5c6370;
+}

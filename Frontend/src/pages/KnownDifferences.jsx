@@ -1,10 +1,16 @@
 import { Alert, Badge, Button, Code, Group, Modal, Pagination, Table, Text, Title } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Eye } from '@phosphor-icons/react';
 import { useState } from 'react';
 
 import { useAuth } from '../api/auth';
 import client from '../api/client';
+import { errorMessage } from '../api/errors';
+import EmptyState from '../ui/EmptyState';
+import { daysSince, formatDate } from '../ui/format';
+import TableSkeleton from '../ui/TableSkeleton';
+import usePageTitle from '../ui/usePageTitle';
 
 const CHANGE_LABELS = {
   missing: 'Missing from Fusion',
@@ -16,6 +22,15 @@ const DECISION_LABELS = {
   rejected_breach: { color: 'red', label: 'Rejected (possible breach)' },
 };
 const PAGE_SIZE = 25;
+
+// How long this difference has been around. Anything unfixed for months is worth chasing at the source.
+function ageText(createdAt) {
+  const days = Math.floor(daysSince(createdAt));
+  if (days < 1) return 'today';
+  if (days < 60) return `${days} day${days === 1 ? '' : 's'} ago`;
+  const months = Math.floor(days / 30);
+  return `${months} months ago`;
+}
 
 const keyText = (naturalKey) => Object.entries(naturalKey ?? {}).map(([k, v]) => `${k} = ${v}`).join(', ');
 
@@ -41,12 +56,13 @@ function DetailsModal({ record, onClose }) {
 }
 
 export default function KnownDifferences() {
+  usePageTitle('Known Differences');
   const queryClient = useQueryClient();
   const { canVote } = useAuth();
   const [page, setPage] = useState(1);
   const [viewing, setViewing] = useState(null);
 
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ['known-differences', page],
     queryFn: () => client.get('diff-records/known/', { params: { page, page_size: PAGE_SIZE } }).then((res) => res.data),
   });
@@ -60,7 +76,7 @@ export default function KnownDifferences() {
       notifications.show({ title: 'Sent back for review', message: 'It now needs two fresh decisions.', color: 'blue' });
     },
     onError: (error) => notifications.show({
-      title: 'Could not reopen', message: error?.response?.data?.error ?? 'Try again.', color: 'red',
+      title: 'Could not reopen', message: errorMessage(error), color: 'red',
     }),
   });
 
@@ -76,11 +92,13 @@ export default function KnownDifferences() {
         or the Vault&apos;s own row changes, it comes back as a new item. The underlying problem is still at Fusion,
         so these stay listed until it is fixed there.
       </Alert>
-      {isError && <Text c="red">Could not load known differences.</Text>}
+      {isError && <Text c="red">{errorMessage(error, 'Could not load known differences.')}</Text>}
       {isLoading ? (
-        <Text c="dimmed">Loading...</Text>
+        <TableSkeleton />
       ) : rows.length === 0 ? (
-        <Text c="dimmed">No known differences in the latest upload.</Text>
+        <EmptyState icon={Eye} title="No known differences">
+          Nothing already decided is still different at Fusion in the latest upload.
+        </EmptyState>
       ) : (
         <Table striped withTableBorder>
           <Table.Thead>
@@ -106,9 +124,12 @@ export default function KnownDifferences() {
                   <Table.Td><Badge color={decision.color}>{decision.label}</Badge></Table.Td>
                   <Table.Td>
                     <Text size="sm">{row.resolved_by ?? ''}</Text>
-                    <Text size="xs" c="dimmed">{row.resolved_at ? new Date(row.resolved_at).toLocaleDateString() : ''}</Text>
+                    <Text size="xs" c="dimmed">{formatDate(row.resolved_at)}</Text>
                   </Table.Td>
-                  <Table.Td>{new Date(row.created_at).toLocaleDateString()}</Table.Td>
+                  <Table.Td>
+                    <Text size="sm">{formatDate(row.created_at)}</Text>
+                    <Text size="xs" c={daysSince(row.created_at) > 90 ? 'orange.8' : 'dimmed'}>{ageText(row.created_at)}</Text>
+                  </Table.Td>
                   <Table.Td>{row.times_seen} upload{row.times_seen === 1 ? '' : 's'}</Table.Td>
                   <Table.Td>
                     <Group gap="xs" wrap="nowrap">

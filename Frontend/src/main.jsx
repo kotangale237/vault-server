@@ -10,10 +10,12 @@ import { BrowserRouter } from 'react-router-dom';
 
 import App from './App.jsx';
 import { queryClient } from './api/queryClient';
+import './styles.css';
+import { theme } from './theme';
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>
-    <MantineProvider defaultColorScheme="light">
+    <MantineProvider theme={theme} defaultColorScheme="light">
       <Notifications />
       <QueryClientProvider client={queryClient}>
         <BrowserRouter>

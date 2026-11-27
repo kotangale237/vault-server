@@ -1,24 +1,20 @@
-import { Alert, Badge, Button, Code, Group, List, Table, Text, Title } from '@mantine/core';
+import { Alert, Button, Code, Group, List, Table, Text, Title } from '@mantine/core';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { useAuth } from '../api/auth';
 import client from '../api/client';
+import { errorMessage } from '../api/errors';
+import { formatDateTime } from '../ui/format';
+import { INTEGRITY_STATUS } from '../ui/labels';
+import StatusBadge from '../ui/StatusBadge';
+import usePageTitle from '../ui/usePageTitle';
 
-const STATUS_BADGE = {
-  running: { color: 'blue', label: 'Running' },
-  ok: { color: 'green', label: 'Matches ledger' },
-  tampered: { color: 'red', label: 'Differs from ledger' },
-  error: { color: 'orange', label: 'Could not run' },
-};
-
-function StatusBadge({ status }) {
-  const { color, label } = STATUS_BADGE[status] ?? { color: 'gray', label: status };
-  return <Badge color={color}>{label}</Badge>;
+function CheckBadge({ status }) {
+  const { label, tone } = INTEGRITY_STATUS[status] ?? { label: status, tone: 'neutral' };
+  return <StatusBadge tone={tone}>{label}</StatusBadge>;
 }
 
-function errorText(error) {
-  return error?.response?.data?.error ?? 'That failed. Try again.';
-}
+const errorText = (error) => errorMessage(error);
 
 function Findings({ check }) {
   const tables = check.details?.tables_with_differences ?? [];
@@ -49,6 +45,7 @@ function Findings({ check }) {
 }
 
 export default function Integrity() {
+  usePageTitle('Integrity');
   const queryClient = useQueryClient();
   const { isAdmin, canVote } = useAuth();
 
@@ -122,7 +119,7 @@ export default function Integrity() {
       {latest?.status === 'tampered' && <Findings check={latest} />}
       {latest?.status === 'ok' && (
         <Alert color="green" mb="md">
-          Last check {new Date(latest.finished_at).toLocaleString()}: all {latest.rows_checked} rows across{' '}
+          Last check {formatDateTime(latest.finished_at)}: all {latest.rows_checked} rows across{' '}
           {latest.tables_checked} tables match the ledger.
         </Alert>
       )}
@@ -146,9 +143,9 @@ export default function Integrity() {
             <Table.Tbody>
               {checks.slice(0, 20).map((row) => (
                 <Table.Tr key={row.id}>
-                  <Table.Td>{new Date(row.started_at).toLocaleString()}</Table.Td>
+                  <Table.Td>{formatDateTime(row.started_at)}</Table.Td>
                   <Table.Td>{row.triggered_by ?? 'Scheduled'}</Table.Td>
-                  <Table.Td><StatusBadge status={row.status} /></Table.Td>
+                  <Table.Td><CheckBadge status={row.status} /></Table.Td>
                   <Table.Td>{row.tables_checked}</Table.Td>
                   <Table.Td>{row.rows_checked}</Table.Td>
                 </Table.Tr>

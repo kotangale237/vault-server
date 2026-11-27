@@ -7,6 +7,7 @@ from rest_framework import serializers
 from vault_review.models import (
     AuditLogEntry, DiffRecord, DiffRecordDecision, IntegrityCheck, SyncBatch, Tier, TrackedTable, UserProfile,
 )
+from vault_review import audit_text
 from vault_review.permissions import ADMIN, role_of
 
 
@@ -82,10 +83,33 @@ class DiffRecordSerializer(serializers.ModelSerializer):
 
 class AuditLogEntrySerializer(serializers.ModelSerializer):
     actor = serializers.StringRelatedField()
+    actor_name = serializers.SerializerMethodField()
+    summary = serializers.SerializerMethodField()
+    category = serializers.SerializerMethodField()
+    severity = serializers.SerializerMethodField()
 
     class Meta:
         model = AuditLogEntry
-        fields = ['id', 'timestamp', 'actor', 'action', 'batch', 'diff_record', 'details']
+        fields = [
+            'id', 'timestamp', 'actor', 'actor_name', 'action', 'category', 'severity', 'summary',
+            'batch', 'diff_record', 'details',
+        ]
+
+    def get_actor_name(self, obj):
+        if obj.actor is None:
+            return 'Vault'
+        profile = getattr(obj.actor, 'profile', None)
+        return (profile.full_name if profile else '') or obj.actor.username
+
+    def get_summary(self, obj):
+        return audit_text.describe(obj)
+
+    def get_category(self, obj):
+        return audit_text.category_of(obj.action)
+
+    def get_severity(self, obj):
+        return audit_text.severity_of(obj.action)
+
 
 class IntegrityCheckSerializer(serializers.ModelSerializer):
     triggered_by = serializers.StringRelatedField()

@@ -1,15 +1,18 @@
 import { AppShell, Avatar, Badge, Box, Button, Divider, Group, NavLink, Text } from '@mantine/core';
-import { ClipboardText, Eye, Key, ListChecks, ShieldCheck, SignOut, Table, UploadSimple, UsersThree } from '@phosphor-icons/react';
+import { ClipboardText, Eye, House, Key, ListChecks, ShieldCheck, SignOut, Table, UploadSimple, UsersThree } from '@phosphor-icons/react';
 import { useQuery } from '@tanstack/react-query';
 import { useDisclosure } from '@mantine/hooks';
+import { Suspense } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 
 import { ROLE_LABELS, logout, useAuth } from '../api/auth';
 import client from '../api/client';
-import logo from '../assets/iiitdmj_logo.png';
+import TableSkeleton from '../ui/TableSkeleton';
+import BrandHeader from './BrandHeader';
 import ChangePasswordModal from './ChangePasswordModal';
 
 const NAV_ITEMS = [
+  { path: '/dashboard', label: 'Dashboard', icon: House },
   { path: '/uploads', label: 'Uploads', icon: UploadSimple },
   { path: '/review-changes', label: 'Review Changes', icon: ListChecks, badge: true },
   { path: '/categorize-tables', label: 'Categorize Tables', icon: Table },
@@ -26,13 +29,6 @@ function useDiffSummary() {
     refetchInterval: 15000,
   });
 }
-
-const MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEPT', 'OCT', 'NOV', 'DEC'];
-
-const today = () => {
-  const now = new Date();
-  return `${now.getDate()} ${MONTHS[now.getMonth()]} ${now.getFullYear()}`;
-};
 
 // Badges show exact counts up to 999 -- past that the number itself stops
 // being useful at a glance, so it's abbreviated (e.g. "1.2k").
@@ -64,24 +60,11 @@ export default function Layout() {
   };
 
   return (
+    <>
+    <a href="#main-content" className="skip-link">Skip to main content</a>
     <AppShell navbar={{ width: 240, breakpoint: 'sm' }} header={{ height: 66 }} padding="md">
       <AppShell.Header>
-        <Group h="100%" px="md" justify="space-between" wrap="nowrap">
-          <Group gap="sm" wrap="nowrap">
-            <Box component="img" src={logo} alt="PDPM IIITDM Jabalpur" h={40} />
-            <Box style={{ borderLeft: '3px solid #15abff', paddingLeft: 12 }}>
-              <Text fw={900} size="sm" lts={1} c="#0b1220">
-                PDPM IIITDM <span style={{ color: '#15abff' }}>JABALPUR</span>
-              </Text>
-              <Text size="xs" c="dimmed" fw={800} style={{ fontFamily: 'monospace', letterSpacing: 2 }}>
-                VAULT SERVER
-              </Text>
-            </Box>
-          </Group>
-          <Text size="xs" c="dimmed" fw={800} style={{ fontFamily: 'monospace' }}>
-            {today()}
-          </Text>
-        </Group>
+        <BrandHeader />
       </AppShell.Header>
       <AppShell.Navbar p="md" style={{ display: 'flex', flexDirection: 'column' }}>
         <Box style={{ flex: 1, overflowY: 'auto' }}>
@@ -137,10 +120,13 @@ export default function Layout() {
           </Button>
         </Group>
       </AppShell.Navbar>
-      <AppShell.Main style={{ height: 'calc(100vh - 66px)', overflow: 'auto' }}>
-        <Outlet />
+      <AppShell.Main id="main-content" tabIndex={-1} style={{ height: 'calc(100vh - 66px)', overflow: 'auto' }}>
+        <Suspense fallback={<TableSkeleton />}>
+          <Outlet />
+        </Suspense>
       </AppShell.Main>
       <ChangePasswordModal opened={passwordOpen} onClose={closePassword} />
     </AppShell>
+    </>
   );
 }

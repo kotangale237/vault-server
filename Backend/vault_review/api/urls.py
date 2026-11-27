@@ -1,10 +1,10 @@
 from django.urls import path
-from rest_framework.authtoken.views import obtain_auth_token
 from rest_framework.routers import DefaultRouter
 
+from .login import LoginView
 from .views import (
     AuditLogEntryViewSet, DiffRecordViewSet, IntegrityCheckViewSet, SyncBatchViewSet, TierViewSet, TrackedTableViewSet,
-    UserViewSet, change_password, whoami,
+    UserViewSet, change_password, dashboard, whoami,
 )
 
 router = DefaultRouter()
@@ -17,7 +17,8 @@ router.register('integrity', IntegrityCheckViewSet, basename='integrity')
 router.register('users', UserViewSet, basename='user')
 
 urlpatterns = [
-    path('auth/login/', obtain_auth_token, name='api-login'),
+    path('auth/login/', LoginView.as_view(), name='api-login'),
     path('auth/whoami/', whoami, name='api-whoami'),
+    path('dashboard/', dashboard, name='api-dashboard'),
     path('auth/change-password/', change_password, name='api-change-password'),
 ] + router.urls

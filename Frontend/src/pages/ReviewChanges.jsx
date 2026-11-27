@@ -6,6 +6,9 @@ import { useState } from 'react';
 
 import { useAuth } from '../api/auth';
 import client from '../api/client';
+import { errorMessage } from '../api/errors';
+import TableSkeleton from '../ui/TableSkeleton';
+import usePageTitle from '../ui/usePageTitle';
 import TierTabs from '../components/TierTabs';
 
 const DECISION_LABELS = {
@@ -215,7 +218,7 @@ function ReviewModal({ record, opened, onClose, onResolved, currentUsername }) {
           onChange={(e) => setNote(e.currentTarget.value)}
         />
       )}
-      {resolve.isError && <Text c="red" size="sm" mb="sm">Could not resolve. Try again.</Text>}
+      {resolve.isError && <Text c="red" size="sm" mb="sm">{errorMessage(resolve.error, 'Could not save your decision.')}</Text>}
       {!canVote ? (
         <Text c="dimmed" size="sm" mt="md">Your role is read-only, so you can view this change but not decide on it.</Text>
       ) : shown.status === 'pending' ? (
@@ -322,7 +325,7 @@ function ChangeSection({ tierName, trackedTableId, changeType, count, onChanged,
         )}
       </Group>
       {isLoading ? (
-        <Text c="dimmed" size="sm">Loading...</Text>
+        <TableSkeleton rows={5} />
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
           <div style={{ flex: 1, minHeight: 0, overflow: 'auto', border: '1px solid var(--mantine-color-gray-3)' }}>
@@ -376,7 +379,7 @@ function TableDetailView({ tierName, table, onBack, currentUsername }) {
         <Title order={4}>{table.tracked_table_name}</Title>
       </Group>
       {isLoading ? (
-        <Text c="dimmed">Loading...</Text>
+        <TableSkeleton />
       ) : (
         <Tabs defaultValue="new" style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
           <Tabs.List style={{ flexShrink: 0 }}>
@@ -405,7 +408,7 @@ function TableDetailView({ tierName, table, onBack, currentUsername }) {
 function TableListView({ tierName, onSelectTable }) {
   const { data, isLoading } = useTableSummary(tierName);
 
-  if (isLoading) return <Text c="dimmed">Loading...</Text>;
+  if (isLoading) return <TableSkeleton />;
   if (!data || data.length === 0) return <Text c="dimmed">No pending changes in this tier.</Text>;
 
   return (
@@ -447,6 +450,7 @@ function parseDownloadFilename(contentDisposition) {
 }
 
 export default function ReviewChanges() {
+  usePageTitle('Review Changes');
   const { data: tiers, isLoading: tiersLoading } = useTiers();
   const { data: globalSummary } = useTableSummary(null);
   const { username: currentUsername, isAdmin } = useAuth();
@@ -469,14 +473,14 @@ export default function ReviewChanges() {
       window.URL.revokeObjectURL(blobUrl);
       notifications.show({ title: 'Baseline exported', message: `${filename} downloaded.`, color: 'green' });
     } catch (error) {
-      const message = error?.response?.data?.error ?? 'Could not export baseline.';
+      const message = errorMessage(error, 'Could not export baseline.');
       notifications.show({ title: 'Export failed', message, color: 'red' });
     } finally {
       setIsExportingBaseline(false);
     }
   };
 
-  if (tiersLoading) return <Text c="dimmed">Loading...</Text>;
+  if (tiersLoading) return <TableSkeleton />;
 
   const activeTier = (tiers ?? []).find((t) => t.id === activeTierId) ?? tiers?.[0];
 

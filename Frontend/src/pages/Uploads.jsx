@@ -5,29 +5,23 @@ import { notifications } from '@mantine/notifications';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 
+import { UploadSimple } from '@phosphor-icons/react';
+
 import { useAuth } from '../api/auth';
 import client from '../api/client';
+import { errorMessage } from '../api/errors';
+import EmptyState from '../ui/EmptyState';
+import { formatDate, formatDateTime } from '../ui/format';
+import { BATCH_STATUS } from '../ui/labels';
+import StatusBadge from '../ui/StatusBadge';
+import TableSkeleton from '../ui/TableSkeleton';
+import usePageTitle from '../ui/usePageTitle';
 
 const ACTIVE_STATUSES = ['pending', 'staging', 'diffing'];
 const TYPE_LABELS = { diff: 'Compare', seed_baseline: 'Set Baseline' };
-const STATUS_LABELS = {
-  pending: { label: 'Queued', color: 'gray' },
-  staging: { label: 'Loading file', color: 'blue' },
-  diffing: { label: 'Comparing', color: 'blue' },
-  diffed: { label: 'Ready for review', color: 'green' },
-  needs_confirmation: { label: 'Needs confirmation', color: 'orange' },
-  seeded: { label: 'Baseline set', color: 'green' },
-  failed: { label: 'Failed', color: 'red' },
-  discarded: { label: 'Discarded', color: 'gray' },
-  withdrawn: { label: 'Withdrawn', color: 'gray' },
-  applied: { label: 'Applied', color: 'green' },
-};
-
 const todayLocal = () => new Date().toLocaleDateString('en-CA'); // YYYY-MM-DD in local time
 
-function errorText(error) {
-  return error?.response?.data?.error ?? 'That failed. Check the file and try again.';
-}
+const errorText = (error) => errorMessage(error, 'That failed. Check the file and try again.');
 
 // What the upload did, in words: new items to review versus ones already
 // decided / still waiting from an earlier upload.
@@ -198,6 +192,7 @@ function WithdrawModal({ batch, opened, onClose, onChanged }) {
 }
 
 export default function Uploads() {
+  usePageTitle('Uploads');
   const queryClient = useQueryClient();
   const { isAdmin } = useAuth();
   const [dumpDate, setDumpDate] = useState(todayLocal());
@@ -301,9 +296,11 @@ export default function Uploads() {
         </Alert>
       )}
       {isLoading ? (
-        <Text c="dimmed">Loading...</Text>
+        <TableSkeleton />
       ) : rows.length === 0 ? (
-        <Text c="dimmed">No dumps uploaded yet.</Text>
+        <EmptyState icon={UploadSimple} title="No dumps uploaded yet">
+          {isAdmin ? 'Pick the date the dump was taken, then choose the file to upload.' : 'Uploads from admins will appear here.'}
+        </EmptyState>
       ) : (
         <Table striped withTableBorder>
           <Table.Thead>
@@ -320,7 +317,7 @@ export default function Uploads() {
           </Table.Thead>
           <Table.Tbody>
             {rows.map((row) => {
-              const status = STATUS_LABELS[row.status] ?? { label: row.status, color: 'gray' };
+              const status = BATCH_STATUS[row.status] ?? { label: row.status, tone: 'neutral' };
               const hasReport = row.batch_type === 'diff'
                 && ((row.preflight?.warnings ?? []).length > 0 || (row.preflight?.info ?? []).length > 0);
               return (
@@ -331,10 +328,10 @@ export default function Uploads() {
                       {TYPE_LABELS[row.batch_type] ?? row.batch_type}
                     </Badge>
                   </Table.Td>
-                  <Table.Td>{row.dump_date ? new Date(`${row.dump_date}T00:00`).toLocaleDateString() : ''}</Table.Td>
+                  <Table.Td>{formatDate(row.dump_date ? `${row.dump_date}T00:00` : null)}</Table.Td>
                   <Table.Td>{row.uploaded_by}</Table.Td>
-                  <Table.Td>{new Date(row.uploaded_at).toLocaleString()}</Table.Td>
-                  <Table.Td><Badge color={status.color} variant="light">{status.label}</Badge></Table.Td>
+                  <Table.Td>{formatDateTime(row.uploaded_at)}</Table.Td>
+                  <Table.Td><StatusBadge tone={status.tone}>{status.label}</StatusBadge></Table.Td>
                   <Table.Td>
                     <Text size="xs">{summaryText(row)}</Text>
                     {row.error_message && <Text size="xs" c="red">{row.error_message}</Text>}

@@ -1,15 +1,20 @@
+import { lazy, Suspense } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 
 import { useAuth } from './api/auth';
 import Layout from './components/Layout';
-import AuditLog from './pages/AuditLog';
-import CategorizeTables from './pages/CategorizeTables';
-import Integrity from './pages/Integrity';
-import KnownDifferences from './pages/KnownDifferences';
-import Login from './pages/Login';
-import ReviewChanges from './pages/ReviewChanges';
-import Uploads from './pages/Uploads';
-import Users from './pages/Users';
+
+// Each screen is loaded the first time it is opened, so the first page load
+// downloads only what it needs instead of the whole app.
+const Login = lazy(() => import('./pages/Login'));
+const Dashboard = lazy(() => import('./pages/Dashboard'));
+const CategorizeTables = lazy(() => import('./pages/CategorizeTables'));
+const Uploads = lazy(() => import('./pages/Uploads'));
+const ReviewChanges = lazy(() => import('./pages/ReviewChanges'));
+const KnownDifferences = lazy(() => import('./pages/KnownDifferences'));
+const Integrity = lazy(() => import('./pages/Integrity'));
+const AuditLog = lazy(() => import('./pages/AuditLog'));
+const Users = lazy(() => import('./pages/Users'));
 
 function RequireAuth({ children }) {
   const { loading, authenticated } = useAuth();
@@ -20,24 +25,27 @@ function RequireAuth({ children }) {
 
 export default function App() {
   return (
-    <Routes>
-      <Route path="/login" element={<Login />} />
-      <Route
-        element={(
-          <RequireAuth>
-            <Layout />
-          </RequireAuth>
-        )}
-      >
-        <Route path="/categorize-tables" element={<CategorizeTables />} />
-        <Route path="/uploads" element={<Uploads />} />
-        <Route path="/review-changes" element={<ReviewChanges />} />
-        <Route path="/known-differences" element={<KnownDifferences />} />
-        <Route path="/integrity" element={<Integrity />} />
-        <Route path="/audit-log" element={<AuditLog />} />
-        <Route path="/users" element={<Users />} />
-        <Route path="*" element={<Navigate to="/categorize-tables" replace />} />
-      </Route>
-    </Routes>
+    <Suspense fallback={null}>
+      <Routes>
+        <Route path="/login" element={<Login />} />
+        <Route
+          element={(
+            <RequireAuth>
+              <Layout />
+            </RequireAuth>
+          )}
+        >
+          <Route path="/dashboard" element={<Dashboard />} />
+          <Route path="/categorize-tables" element={<CategorizeTables />} />
+          <Route path="/uploads" element={<Uploads />} />
+          <Route path="/review-changes" element={<ReviewChanges />} />
+          <Route path="/known-differences" element={<KnownDifferences />} />
+          <Route path="/integrity" element={<Integrity />} />
+          <Route path="/audit-log" element={<AuditLog />} />
+          <Route path="/users" element={<Users />} />
+          <Route path="*" element={<Navigate to="/dashboard" replace />} />
+        </Route>
+      </Routes>
+    </Suspense>
   );
 }

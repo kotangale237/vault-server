@@ -339,3 +339,10 @@ class UserProfile(models.Model):
 
     def __str__(self):
         return f'{self.full_name} ({self.role})'
+
+
+class TokenActivity(models.Model):
+    """When a sign-in token was last used, so idle sessions can be ended (see authentication.py)."""
+
+    token = models.OneToOneField('authtoken.Token', on_delete=models.CASCADE, related_name='activity')
+    last_seen = models.DateTimeField()

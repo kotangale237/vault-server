@@ -8,6 +8,10 @@ import { useState } from 'react';
 
 import { ROLE_LABELS, useAuth } from '../api/auth';
 import client from '../api/client';
+import { errorMessage } from '../api/errors';
+import { formatDateTime } from '../ui/format';
+import TableSkeleton from '../ui/TableSkeleton';
+import usePageTitle from '../ui/usePageTitle';
 
 const ROLE_OPTIONS = [
   { value: 'admin', label: 'Admin -- full access' },
@@ -16,12 +20,7 @@ const ROLE_OPTIONS = [
 ];
 const ROLE_COLORS = { admin: 'red', reviewer: 'blue', auditor: 'gray' };
 
-// DRF returns {field: ["msg"]} or {non_field_errors: [...]}; show it plainly.
-function errorText(error) {
-  const data = error?.response?.data;
-  if (!data || typeof data !== 'object') return 'That failed. Try again.';
-  return Object.values(data).flat().join(' ');
-}
+const errorText = (error) => errorMessage(error);
 
 function UserModal({ user, opened, onClose, isSelf }) {
   const queryClient = useQueryClient();
@@ -89,11 +88,12 @@ function UserModal({ user, opened, onClose, isSelf }) {
 }
 
 export default function Users() {
+  usePageTitle('Users');
   const { username: me, isAdmin } = useAuth();
   const [editing, setEditing] = useState(null);
   const [opened, { open, close }] = useDisclosure(false);
 
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ['users'],
     queryFn: () => client.get('users/').then((res) => res.data),
     enabled: isAdmin,
@@ -116,9 +116,9 @@ export default function Users() {
         Changes are approved by two different people, so keep at least two active Reviewers or Admins. Accounts are
         deactivated rather than deleted, so past decisions always show who made them.
       </Alert>
-      {isError && <Text c="red">Could not load users.</Text>}
+      {isError && <Text c="red">{errorMessage(error, 'Could not load users.')}</Text>}
       {isLoading ? (
-        <Text c="dimmed">Loading...</Text>
+        <TableSkeleton rows={4} />
       ) : (
         <Table striped withTableBorder>
           <Table.Thead>
@@ -142,7 +142,7 @@ export default function Users() {
                     : <Badge color="orange" variant="light">No access</Badge>}
                 </Table.Td>
                 <Table.Td>{user.is_active ? 'Active' : <Text c="dimmed" size="sm">Inactive</Text>}</Table.Td>
-                <Table.Td>{user.last_login ? new Date(user.last_login).toLocaleString() : 'Never'}</Table.Td>
+                <Table.Td>{user.last_login ? formatDateTime(user.last_login) : 'Never'}</Table.Td>
                 <Table.Td><Button size="xs" variant="light" onClick={() => openFor(user)}>Edit</Button></Table.Td>
               </Table.Tr>
             ))}

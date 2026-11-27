@@ -2,10 +2,14 @@ import { Badge, Button, Group, Modal, Pagination, Select, Table, TagsInput, Text
 import { useForm } from '@mantine/form';
 import { useDisclosure } from '@mantine/hooks';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Table as TableIcon } from '@phosphor-icons/react';
 import { useEffect, useState } from 'react';
 
 import { useAuth } from '../api/auth';
 import client from '../api/client';
+import EmptyState from '../ui/EmptyState';
+import TableSkeleton from '../ui/TableSkeleton';
+import usePageTitle from '../ui/usePageTitle';
 import TierManagePopover from '../components/TierManagePopover';
 import TierTabs from '../components/TierTabs';
 
@@ -114,7 +118,9 @@ function TierPanel({ tier, tiers, tables, search }) {
   return (
     <>
       {tables.length === 0 ? (
-        <Text c="dimmed">No tables in this tier.</Text>
+        <EmptyState icon={TableIcon} title="No tables in this tier">
+          Move a table here from another tier, or new tables found in the baseline appear in the first tier.
+        </EmptyState>
       ) : (
         <Table striped withTableBorder>
           <Table.Thead>
@@ -174,6 +180,7 @@ function TierPanel({ tier, tiers, tables, search }) {
 }
 
 export default function CategorizeTables() {
+  usePageTitle('Categorize Tables');
   const { data: tiers, isLoading: tiersLoading } = useTiers();
   const { data: tables, isLoading: tablesLoading } = useTrackedTables();
   const [activeTierId, setActiveTierId] = useState(null);
@@ -199,7 +206,7 @@ export default function CategorizeTables() {
   }, [tiers, activeTierId]);
 
   if (tiersLoading || tablesLoading) {
-    return <Text c="dimmed">Loading...</Text>;
+    return <TableSkeleton />;
   }
 
   const activeTier = (tiers ?? []).find((t) => t.id === activeTierId) ?? tiers?.[0];

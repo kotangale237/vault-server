@@ -134,10 +134,13 @@ def drop_database(db_name, attempts=3):
     for attempt in range(1, attempts + 1):
         try:
             with _maintenance_connection() as conn, conn.cursor() as cur:
-                # Refuse-to-drop-while-connected guard: terminate any lingering backends first.
+                # Refuse-to-drop-while-connected guard: terminate lingering backends first --
+                # but only this role's own. Someone else's session (a database viewer a person
+                # has open, say) isn't ours to kill, and trying aborts the whole drop with a
+                # permission error; leaving it lets the retry below handle it instead.
                 cur.execute(
                     'SELECT pg_terminate_backend(pid) FROM pg_stat_activity '
-                    'WHERE datname = %s AND pid <> pg_backend_pid()',
+                    'WHERE datname = %s AND pid <> pg_backend_pid() AND usename = current_user',
                     (db_name,),
                 )
                 cur.execute(sql.SQL('DROP DATABASE IF EXISTS {}').format(sql.Identifier(db_name)))

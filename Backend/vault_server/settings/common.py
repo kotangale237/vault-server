@@ -79,7 +79,7 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [
-        'rest_framework.authentication.TokenAuthentication',
+        'vault_review.authentication.IdleExpiringTokenAuthentication',
     ],
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
@@ -120,3 +120,7 @@ UPLOAD_GATE = {
     'STUCK_BATCH_MINUTES': 30,     # an upload still "in progress" after this long counts as interrupted
     'FREE_SPACE_FACTOR': 3,        # free disk needed, as a multiple of the file's size
 }
+
+# A sign-in that has not been used for this many hours is ended; the next request asks the person to
+# sign in again. Active use keeps it alive. See vault_review/authentication.py.
+AUTH_IDLE_TIMEOUT_HOURS = 8
