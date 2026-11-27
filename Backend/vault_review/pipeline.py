@@ -237,8 +237,14 @@ def create_baseline_export():
 
 
 def _table_exists(conn, table_name):
+    # An exact-name lookup. (to_regclass('Course') would fold the name to lower case and wrongly report
+    # Fusion's capitalised tables as absent.)
     with conn.cursor() as cur:
-        cur.execute('SELECT to_regclass(%s) IS NOT NULL', (table_name,))
+        cur.execute(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
+            "WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND table_name = %s)",
+            (table_name,),
+        )
         return cur.fetchone()[0]
 
 

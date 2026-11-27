@@ -355,3 +355,34 @@ class StaleChangeTests(ApplyBase):
         self.assertEqual(result.status_code, 200, result.data)
         self.assertEqual((result.data['applied'], result.data['out_of_date'], result.data['failed']), (1, 1, []))
         self.assertEqual(sorted(r['roll'] for r in self.rows(self.base_db, 'grades')), ['A8', 'A9'])
+
+
+class MixedCaseTableNameTests(ApplyBase):
+    """Fusion's Django tables have capitals in their names ("FeePayments", "Course"). A name must never be
+    case-folded, or those tables look absent from every upload and are silently never compared."""
+
+    def make_fee_tables(self):
+        self.both('CREATE TABLE "FeePayments" (id integer PRIMARY KEY, amount integer)')
+        self.put(self.base_db, 'FeePayments', {'id': 1, 'amount': 10})
+        self.put(self.stg_db, 'FeePayments', {'id': 1, 'amount': 99})
+        self.put(self.stg_db, 'FeePayments', {'id': 2, 'amount': 5})
+        self.track('FeePayments')
+
+    def test_the_table_is_seen_as_present(self):
+        self.make_fee_tables()
+        conn = psycopg2.connect(dbname=self.stg_db, **pipeline._db_creds())
+        try:
+            self.assertTrue(pipeline._table_exists(conn, 'FeePayments'))
+            self.assertFalse(pipeline._table_exists(conn, 'feepayments'))  # a different name in Postgres
+            self.assertFalse(pipeline._table_exists(conn, 'NoSuchTable'))
+        finally:
+            conn.close()
+
+    def test_changes_in_such_a_table_are_found_and_can_be_approved(self):
+        self.make_fee_tables()
+        self.upload()
+        self.assertEqual(
+            sorted(DiffRecord.objects.values_list('change_type', flat=True)), [D.CHANGE_CONFLICT, D.CHANGE_NEW],
+        )
+        self.approve(DiffRecord.objects.get(change_type=D.CHANGE_CONFLICT))
+        self.assertEqual({r['id']: r['amount'] for r in self.rows(self.base_db, 'FeePayments')}, {1: 99})
