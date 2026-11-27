@@ -1,5 +1,5 @@
 import {
-  Alert, Badge, Button, FileButton, Group, List, Modal, Stack, Table, Text, TextInput, Textarea, Title,
+  Alert, Badge, Button, FileButton, Group, List, Modal, Stack, Table, Text, Textarea, Title,
 } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -19,11 +19,10 @@ import usePageTitle from '../ui/usePageTitle';
 
 const ACTIVE_STATUSES = ['pending', 'staging', 'diffing'];
 const TYPE_LABELS = { diff: 'Compare', seed_baseline: 'Set Baseline' };
-const todayLocal = () => new Date().toLocaleDateString('en-CA'); // YYYY-MM-DD in local time
-
-// PostgreSQL archives (*.dump and friends) record when they were made, so the server reads the date from
-// inside the file. Plain .sql files don't, so for those the date has to be typed.
-const looksLikeArchive = (file) => /\.(dump|backup|tar)$/i.test(file.name);
+// The date the file was last changed, read by the browser from the file itself (YYYY-MM-DD, local time).
+// The server uses it only when the file carries no date of its own (a plain .sql file): a PostgreSQL
+// archive records exactly when it was made, and that always wins.
+const fileDate = (file) => (file.lastModified ? new Date(file.lastModified).toLocaleDateString('en-CA') : null);
 const ACCEPTED_FILES = '.dump,.backup,.tar,.sql';
 
 const errorText = (error) => errorMessage(error, 'That failed. Check the file and try again.');
@@ -208,8 +207,6 @@ export default function Uploads() {
   usePageTitle('Uploads');
   const queryClient = useQueryClient();
   const { isAdmin } = useAuth();
-  const [dumpDate, setDumpDate] = useState(todayLocal());
-  const [dateTouched, setDateTouched] = useState(false);
   const [reportFor, setReportFor] = useState(null);
   const [withdrawFor, setWithdrawFor] = useState(null);
 
@@ -237,15 +234,10 @@ export default function Uploads() {
   };
 
   const send = (path) => (file) => {
-    const archive = looksLikeArchive(file);
-    if (!archive && !dumpDate) {
-      // Same shape as a server refusal, so it is shown the same way.
-      return Promise.reject({ response: { status: 400, data: { error: 'Enter the date this dump was taken: a .sql file does not record it.' } } });
-    }
     const formData = new FormData();
     formData.append('file', file);
-    // An archive's own date is used unless the person deliberately typed another one.
-    if (dumpDate && (!archive || dateTouched)) formData.append('dump_date', dumpDate);
+    const modified = fileDate(file);
+    if (modified) formData.append('file_modified', modified);
     return client.post(path, formData, { headers: { 'Content-Type': 'multipart/form-data' } });
   };
   const upload = useMutation({ mutationFn: send('sync-batches/upload/'), onSuccess: refresh });
@@ -261,7 +253,6 @@ export default function Uploads() {
   const rows = data ?? [];
   const held = rows.find((row) => row.status === 'needs_confirmation');
   const latestReviewable = rows.find((row) => row.batch_type === 'diff' && row.status === 'diffed');
-  const dateOk = !dumpDate || dumpDate <= todayLocal(); // empty is fine for archives; the server checks .sql files
 
   return (
     <>
@@ -269,23 +260,13 @@ export default function Uploads() {
         <Title order={3}>Uploads</Title>
         {isAdmin && baselineStatusKnown && (
           <Group gap="sm" align="flex-end">
-            <TextInput
-              type="date"
-              label="Dump taken on"
-              description=".dump files carry their own date; type one for .sql"
-              size="xs"
-              value={dumpDate}
-              max={todayLocal()}
-              onChange={(e) => { setDumpDate(e.currentTarget.value); setDateTouched(true); }}
-              error={dateOk ? null : 'The date cannot be in the future'}
-            />
             {baselineIsEmpty ? (
               <FileButton onChange={(file) => file && setBaseline.mutate(file)} accept={ACCEPTED_FILES}>
-                {(props) => <Button {...props} color="blue" disabled={!dateOk} loading={setBaseline.isPending}>Set Baseline</Button>}
+                {(props) => <Button {...props} color="blue" loading={setBaseline.isPending}>Set Baseline</Button>}
               </FileButton>
             ) : (
               <FileButton onChange={(file) => file && upload.mutate(file)} accept={ACCEPTED_FILES}>
-                {(props) => <Button {...props} disabled={!dateOk} loading={upload.isPending}>Upload dump</Button>}
+                {(props) => <Button {...props} loading={upload.isPending}>Upload dump</Button>}
               </FileButton>
             )}
           </Group>
@@ -320,7 +301,7 @@ export default function Uploads() {
         <TableSkeleton />
       ) : rows.length === 0 ? (
         <EmptyState icon={UploadSimple} title="No dumps uploaded yet">
-          {isAdmin ? 'Choose a dump file (.dump or .sql). For a .sql file, also set the date it was taken.' : 'Uploads from admins will appear here.'}
+          {isAdmin ? 'Choose a dump file (.dump or .sql) to upload.' : 'Uploads from admins will appear here.'}
         </EmptyState>
       ) : (
         <Table striped withTableBorder>
@@ -349,7 +330,10 @@ export default function Uploads() {
                       {TYPE_LABELS[row.batch_type] ?? row.batch_type}
                     </Badge>
                   </Table.Td>
-                  <Table.Td>{formatDate(row.dump_date ? `${row.dump_date}T00:00` : null)}</Table.Td>
+                  <Table.Td>
+                    <Text size="sm">{formatDate(row.dump_date ? `${row.dump_date}T00:00` : null)}</Text>
+                    {row.preflight?.source?.date_from === 'file' && <Text size="xs" c="dimmed">from the file&apos;s date</Text>}
+                  </Table.Td>
                   <Table.Td>{row.uploaded_by}</Table.Td>
                   <Table.Td>{formatDateTime(row.uploaded_at)}</Table.Td>
                   <Table.Td><StatusBadge tone={status.tone}>{status.label}</StatusBadge></Table.Td>

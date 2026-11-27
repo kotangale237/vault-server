@@ -55,7 +55,7 @@ outside that review.
 
 | Task | How |
 |---|---|
-| Dump files from Fusion | Either format works, chosen by what is *inside* the file, not its name. **Archives** (`pg_dump -Fc -f fusion.dump <database>`, usually `*.dump`) are recommended: smaller, and they record the date they were made and the database they came from, so the Vault fills in the dump date itself and warns if a file came from a different database than last time. **Plain SQL** (`pg_dump -f fusion.sql <database>`) also works; for those, type the dump date on the Uploads page. Do not use PowerShell's `>` to write a dump (it makes UTF-16 text); use `-f`. |
+| Dump files from Fusion | Either format works, chosen by what is *inside* the file, not its name. **Archives** (`pg_dump -Fc -f fusion.dump <database>`, usually `*.dump`) are recommended: smaller, and they record the date they were made and the database they came from, so the Vault fills in the dump date itself and warns if a file came from a different database than last time. **Plain SQL** (`pg_dump -f fusion.sql <database>`) also works; for those, the Vault uses the file's last-modified date (the Uploads page says "from the file's date"). Do not use PowerShell's `>` to write a dump (it makes UTF-16 text); use `-f`. |
 | Upgrade to a new version | Pull the code, `pip install -r requirements.txt`, run `setup.bat` again, restart the servers. |
 | Someone forgot their password | An admin resets it on the *Users* page. |
 | The only admin forgot theirs | `venv\Scripts\python manage.py create_first_admin --reset --username <name>` (run on the server). The password goes back to `admin123` and must be changed at next sign-in. |

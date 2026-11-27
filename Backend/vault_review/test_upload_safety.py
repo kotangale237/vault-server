@@ -196,6 +196,38 @@ class UploadApiTests(TestCase):
         self.upload(content=GOOD_DUMP + '-- other\n', dump_date='2026-11-10')
         self.assertEqual(SyncBatch.objects.order_by('-id').first().preflight['upload_warnings'], [])
 
+    # --- where the dump date comes from (the screen no longer asks for it) ---
+
+    def test_a_plain_file_uses_its_own_last_modified_date(self):
+        self.assertEqual(self.upload(file_modified='2026-11-01').status_code, 201)
+        batch = SyncBatch.objects.get()
+        self.assertEqual(batch.dump_date, date(2026, 11, 1))
+        self.assertEqual(batch.preflight['source']['date_from'], 'file')
+
+    def test_a_date_that_is_entered_still_wins_over_the_files(self):
+        self.upload(dump_date='2026-11-05', file_modified='2026-11-01')
+        batch = SyncBatch.objects.get()
+        self.assertEqual((batch.dump_date, batch.preflight['source']['date_from']), (date(2026, 11, 5), 'entered'))
+
+    def test_a_file_date_that_is_unusable_is_ignored_not_refused(self):
+        in_future = (timezone.localdate() + timedelta(days=3)).isoformat()
+        for number, bad in enumerate(('yesterday', in_future, '')):
+            res = self.upload(content=GOOD_DUMP + f'-- variant {number}\n', file_modified=bad)
+            self.assertEqual(res.status_code, 201, (bad, res.data))
+            SyncBatch.objects.update(status=S.STATUS_DIFFED)  # let the next upload start
+        self.assertEqual({b.dump_date for b in SyncBatch.objects.all()}, {None})
+
+    def test_no_date_anywhere_is_allowed(self):
+        self.assertEqual(self.upload().status_code, 201)
+        batch = SyncBatch.objects.get()
+        self.assertEqual((batch.dump_date, batch.preflight['source']['date_from']), (None, ''))
+
+    def test_an_old_file_date_triggers_the_older_dump_warning(self):
+        self.make_batch(S.STATUS_DIFFED, dump_date=date(2026, 11, 10))
+        self.upload(content=GOOD_DUMP + '-- other\n', file_modified='2026-11-01')
+        newest = SyncBatch.objects.order_by('-id').first()
+        self.assertEqual([w['code'] for w in newest.preflight['upload_warnings']], ['older_dump'])
+
     # --- one at a time, and stuck uploads ---
 
     def test_second_upload_is_refused_while_one_is_running(self):

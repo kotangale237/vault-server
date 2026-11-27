@@ -190,8 +190,19 @@ class ArchiveUploadApiTests(ArchiveMaker, TestCase):
         self.assertEqual(batch.dump_date, date.today())  # taken from inside the archive: no date was typed
         source = batch.preflight['source']
         self.assertEqual((source['format'], source['database']), ('custom', name))
+        self.assertEqual(source['date_from'], 'archive')
         self.assertEqual(batch.preflight['upload_warnings'], [])
         self.start.assert_called_once_with(batch.id)
+
+    def test_an_archives_own_date_beats_the_files_last_modified_date(self):
+        # A file copied around has a recent last-modified date whatever its contents; the date the
+        # archive records about itself is the truth, and the file's date must not cause a warning.
+        path, _ = self.make_archive([('A1', 80)])
+        copied_long_after = (date.today() - timedelta(days=10)).isoformat()
+        self.post(path, file_modified=copied_long_after)
+        batch = SyncBatch.objects.get()
+        self.assertEqual((batch.dump_date, batch.preflight['source']['date_from']), (date.today(), 'archive'))
+        self.assertEqual(batch.preflight['upload_warnings'], [])
 
     def test_a_typed_date_that_agrees_with_the_archive_is_fine(self):
         path, _ = self.make_archive([('A1', 80)])

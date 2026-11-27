@@ -169,7 +169,7 @@ class SyncBatchViewSet(viewsets.ReadOnlyModelViewSet):
         checked, error = _check_uploaded_file(request)
         if error:
             return error
-        uploaded_file, info, dump_date, typed_date = checked
+        uploaded_file, info, dump_date, typed_date, date_from = checked
 
         with transaction.atomic():
             _serialize_uploads()
@@ -186,7 +186,7 @@ class SyncBatchViewSet(viewsets.ReadOnlyModelViewSet):
                 dump_date=dump_date,
                 preflight={
                     'upload_warnings': _upload_warnings(info, dump_date, typed_date),
-                    'source': _source_summary(info),
+                    'source': _source_summary(info, date_from),
                 },
             )
             AuditLogEntry.objects.create(
@@ -195,7 +195,7 @@ class SyncBatchViewSet(viewsets.ReadOnlyModelViewSet):
                 batch=batch,
                 details={
                     'filename': uploaded_file.name, 'sha256': info.sha256, 'dump_date': str(dump_date or ''),
-                    'format': info.format,
+                    'format': info.format, 'dump_date_from': date_from,
                 },
             )
         pipeline.start_batch_processing(batch.id)  # after the commit, so the worker can see the row
@@ -213,7 +213,7 @@ class SyncBatchViewSet(viewsets.ReadOnlyModelViewSet):
         checked, error = _check_uploaded_file(request)
         if error:
             return error
-        uploaded_file, info, dump_date, typed_date = checked
+        uploaded_file, info, dump_date, typed_date, date_from = checked
 
         with transaction.atomic():
             _serialize_uploads()
@@ -228,7 +228,7 @@ class SyncBatchViewSet(viewsets.ReadOnlyModelViewSet):
                 uploaded_by=request.user,
                 file_sha256=info.sha256,
                 dump_date=dump_date,
-                preflight={'source': _source_summary(info)},
+                preflight={'source': _source_summary(info, date_from)},
             )
             AuditLogEntry.objects.create(
                 actor=request.user,
@@ -236,7 +236,7 @@ class SyncBatchViewSet(viewsets.ReadOnlyModelViewSet):
                 batch=batch,
                 details={
                     'filename': uploaded_file.name, 'sha256': info.sha256, 'dump_date': str(dump_date or ''),
-                    'format': info.format,
+                    'format': info.format, 'dump_date_from': date_from,
                 },
             )
         pipeline.start_baseline_seed(batch.id)
@@ -352,12 +352,37 @@ def _check_uploaded_file(request):
     except upload_checks.UploadRejected as exc:
         return None, Response({'error': str(exc)}, status=400)
     archive_date = info.archive.created_at.date() if info.archive and info.archive.created_at else None
-    return (uploaded_file, info, typed_date or archive_date, typed_date), None
+    modified_date = _optional_past_date(request.data.get('file_modified'))
+    # Where the dump date comes from, best evidence first: a date someone deliberately entered (API
+    # use only; the screen no longer asks), the date an archive records about itself, and finally the
+    # file's own last-modified date as read by the browser (plain .sql files carry no date at all).
+    if typed_date:
+        dump_date, date_from = typed_date, 'entered'
+    elif archive_date:
+        dump_date, date_from = archive_date, 'archive'
+    elif modified_date:
+        dump_date, date_from = modified_date, 'file'
+    else:
+        dump_date, date_from = None, ''
+    return (uploaded_file, info, dump_date, typed_date, date_from), None
 
 
-def _source_summary(info):
-    """What the file says about itself (archives record their database, time and versions)."""
-    return info.archive.as_dict() if info.archive else {'format': info.format}
+def _optional_past_date(raw):
+    """The date the browser read off the file. It is only a fallback, so anything unusable (not a date, or
+    in the future because a clock is wrong) is ignored rather than refused."""
+    try:
+        value = date.fromisoformat(str(raw))
+    except (TypeError, ValueError):
+        return None
+    return value if value <= timezone.localdate() else None
+
+
+def _source_summary(info, date_from=''):
+    """What the file says about itself (archives record their database, time and versions), and where
+    the dump date came from ('archive', 'file' = its last-modified date, or 'entered')."""
+    summary = info.archive.as_dict() if info.archive else {'format': info.format}
+    summary['date_from'] = date_from
+    return summary
 
 
 def _upload_warnings(info, dump_date, typed_date):
