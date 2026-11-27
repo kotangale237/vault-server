@@ -179,7 +179,7 @@ function WithdrawModal({ batch, opened, onClose, onChanged }) {
         come back with their votes.
       </Text>
       <Alert color="yellow" mb="md">
-        Changes from this upload that two reviewers already approved are <strong>already in the baseline</strong> and are not
+        Changes from this upload that two people already approved are <strong>already in the baseline</strong> and are not
         undone. Only the most recent upload can be withdrawn.
       </Alert>
       <Textarea label="Reason (optional)" value={note} onChange={(e) => setNote(e.currentTarget.value)} mb="sm" />

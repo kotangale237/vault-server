@@ -56,7 +56,7 @@ class AuditTextTests(OverviewBase):
         rec = self.record('A1')
         cases = [
             (self.entry('diff_record_vote_accepted', diff_record=rec, details={'note': 'checked with registrar'}),
-             'voted "Accept" on grades: roll = A1 (reason: checked with registrar)'),
+             'decided "Accept" on grades: roll = A1 (reason: checked with registrar)'),
             (self.entry('diff_record_rejected_breach', diff_record=rec, details={'consensus_of': ['ada', 'rev']}),
              'resolved grades: roll = A1 as "Reject (possible breach)" (agreed by ada and rev)'),
             (self.entry('sync_batch_uploaded', batch=self.batch), 'uploaded "fusion_26_11.sql"'),
@@ -72,7 +72,7 @@ class AuditTextTests(OverviewBase):
             (self.entry('tracked_table_updated', details={'table_name': 'grades', 'tier': 'Critical'}),
              'changed the settings of grades (tier Critical)'),
             (self.entry('diff_records_bulk_voted_accept_new', details={'applied': 3, 'awaiting_second': 7}),
-             'voted Accept on all new rows: 3 applied, 7 waiting for a second reviewer'),
+             'chose Accept for all new rows: 3 applied, 7 waiting for a second person'),
         ]
         for entry, expected in cases:
             self.assertEqual(audit_text.describe(entry), expected, entry.action)

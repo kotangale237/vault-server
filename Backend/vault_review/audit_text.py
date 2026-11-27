@@ -71,7 +71,7 @@ def describe(entry):
 
     if action.startswith('diff_record_vote_'):
         label = DECISION_LABELS.get(action[len('diff_record_vote_'):], action[len('diff_record_vote_'):])
-        return f'voted "{label}" on {_row(entry)}{_note(d)}'
+        return f'decided "{label}" on {_row(entry)}{_note(d)}'
     if action in ('diff_record_accepted', 'diff_record_rejected_breach', 'diff_record_retained', 'diff_record_removed'):
         label = DECISION_LABELS.get(action[len('diff_record_'):], action)
         agreed = d.get('consensus_of') or []
@@ -79,10 +79,10 @@ def describe(entry):
         return f'resolved {_row(entry)} as "{label}"{by}'
     if action == 'diff_records_bulk_voted_accept_new':
         parts = [f'{d.get(k)} {text}' for k, text in (
-            ('applied', 'applied'), ('awaiting_second', 'waiting for a second reviewer'),
+            ('applied', 'applied'), ('awaiting_second', 'waiting for a second person'),
             ('disputed', 'disputed'), ('skipped', 'skipped'),
         ) if d.get(k)]
-        return 'voted Accept on all new rows' + (f': {", ".join(parts)}' if parts else '')
+        return 'chose Accept for all new rows' + (f': {", ".join(parts)}' if parts else '')
     if action == 'diff_record_reopened':
         return f'reopened {_row(entry)} (it had been "{DECISION_LABELS.get(d.get("previous_decision"), d.get("previous_decision"))}")'
 

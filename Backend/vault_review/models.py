@@ -229,7 +229,7 @@ class DiffRecordDecision(models.Model):
     different admins independently recording the same decision (see
     apply_resolution() callers in api/views.py, which only touch the
     baseline once every distinct actor's decision here agrees). Visible
-    by design (not blind): a second reviewer sees the first one's choice
+    by design (not blind): a second person sees the first one's choice
     before casting their own.
     """
 

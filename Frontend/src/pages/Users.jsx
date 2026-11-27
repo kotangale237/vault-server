@@ -15,7 +15,7 @@ import usePageTitle from '../ui/usePageTitle';
 
 const ROLE_OPTIONS = [
   { value: 'admin', label: 'Admin -- full access' },
-  { value: 'reviewer', label: 'Reviewer -- votes on changes' },
+  { value: 'reviewer', label: 'Reviewer -- decides on changes' },
   { value: 'auditor', label: 'Auditor -- read-only' },
 ];
 const ROLE_COLORS = { admin: 'red', reviewer: 'blue', auditor: 'gray' };

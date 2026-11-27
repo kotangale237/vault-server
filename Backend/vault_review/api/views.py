@@ -574,7 +574,7 @@ class DiffRecordViewSet(viewsets.ReadOnlyModelViewSet):
     def bulk_approve_new(self, request):
         """Cast this admin's Accept vote on every pending "new" row at once
         (optionally scoped to one batch). Still subject to dual control --
-        a row only actually applies once a second admin has also voted
+        a row only actually applies once a second person has also decided
         Accept on it. Reserved for new rows only; conflicts and missing
         rows always need individual review regardless of tier."""
         queryset = self.get_queryset().filter(

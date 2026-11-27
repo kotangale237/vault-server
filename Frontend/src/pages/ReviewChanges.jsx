@@ -154,7 +154,7 @@ function VotesList({ decisions, currentUsername }) {
 function RowStatusBadge({ decisions, isDisputed }) {
   if (isDisputed) return <Badge color="red" variant="filled">Disputed</Badge>;
   if (!decisions || decisions.length === 0) return null;
-  return <Badge color="blue" variant="light">1 of 2 reviewers ({decisions[0].actor})</Badge>;
+  return <Badge color="blue" variant="light">1 of 2 decided ({decisions[0].actor})</Badge>;
 }
 
 function ReviewModal({ record, opened, onClose, onResolved, currentUsername }) {
@@ -196,17 +196,17 @@ function ReviewModal({ record, opened, onClose, onResolved, currentUsername }) {
         <FieldList value={shown.change_type === 'missing' ? shown.old_value : shown.new_value} />
       )}
 
-      <Text fw={600} size="sm" mt="md" mb={4}>Approval required: {Math.max(0, (shown.decisions ?? []).length)} of 2 reviewers</Text>
+      <Text fw={600} size="sm" mt="md" mb={4}>Approval required: {Math.max(0, (shown.decisions ?? []).length)} of 2 people have decided</Text>
       <VotesList decisions={shown.decisions} currentUsername={currentUsername} />
 
       {outcome === 'disputed' && (
-        <Text c="red" size="sm" mt="sm">Reviewers disagree and the decision remains pending. A second reviewer must resolve the conflict.</Text>
+        <Text c="red" size="sm" mt="sm">The two decisions disagree, so nothing has been applied. One person can change their decision to settle it.</Text>
       )}
       {outcome === 'awaiting_second' && (
-        <Text c="blue" size="sm" mt="sm">Decision recorded. Awaiting a second reviewer to confirm before the change is applied.</Text>
+        <Text c="blue" size="sm" mt="sm">Your decision is recorded. A second person must make the same decision before the change is applied.</Text>
       )}
       {outcome === 'applied' && (
-        <Text c="green" size="sm" mt="sm">Both reviewers agree. The change has been applied to the baseline.</Text>
+        <Text c="green" size="sm" mt="sm">Two people made the same decision. The change has been applied to the baseline.</Text>
       )}
 
       {canVote && (
@@ -277,8 +277,8 @@ function ChangeSection({ tierName, trackedTableId, changeType, count, onChanged,
       queryClient.invalidateQueries({ queryKey: ['diff-records', tierName, trackedTableId, changeType] });
       onChanged();
       const parts = [];
-      if (result.applied) parts.push(`${result.applied} applied (both admins agreed)`);
-      if (result.awaiting_second) parts.push(`${result.awaiting_second} awaiting a second admin`);
+      if (result.applied) parts.push(`${result.applied} applied (two people agreed)`);
+      if (result.awaiting_second) parts.push(`${result.awaiting_second} waiting for a second person's decision`);
       if (result.disputed) parts.push(`${result.disputed} disputed`);
       if (result.failed?.length) parts.push(`${result.failed.length} failed`);
       notifications.show({

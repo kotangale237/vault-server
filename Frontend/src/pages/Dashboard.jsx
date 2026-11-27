@@ -42,7 +42,7 @@ function attentionItems(data, { isAdmin, canVote }) {
     items.push({
       key: 'disputed', tone: 'bad', icon: ListChecks, to: '/review-changes', cta: 'Open review',
       title: `${plural(review.disputed, 'change is', 'changes are')} disputed`,
-      detail: 'Two reviewers chose different decisions, so it stays pending until the disagreement is settled.',
+      detail: 'Two people made different decisions, so it stays pending until the disagreement is settled.',
     });
   }
   if (uploads.held) {
@@ -62,15 +62,15 @@ function attentionItems(data, { isAdmin, canVote }) {
   if (canVote && review.waiting_for_me > 0) {
     items.push({
       key: 'second', tone: 'warn', icon: ListChecks, to: '/review-changes', cta: 'Confirm changes',
-      title: `${plural(review.waiting_for_me, 'change has', 'changes have')} a colleague's vote and needs yours`,
+      title: `${plural(review.waiting_for_me, 'change already has', 'changes already have')} a colleague's decision and ${review.waiting_for_me === 1 ? 'needs' : 'need'} yours`,
       detail: 'A change is only applied once two different people agree.',
     });
   }
   if (canVote && review.my_turn > 0) {
     items.push({
       key: 'vote', tone: 'busy', icon: ListChecks, to: '/review-changes', cta: 'Start reviewing',
-      title: `${plural(review.my_turn, 'change needs', 'changes need')} your vote`,
-      detail: 'Nobody has voted on these yet.',
+      title: `${plural(review.my_turn, 'change needs', 'changes need')} your decision`,
+      detail: 'Nobody has decided on these yet.',
     });
   }
   if (integrity.ledger_initialized && canVote && daysSince(check?.finished_at) > STALE_CHECK_DAYS) {
@@ -97,7 +97,7 @@ function attentionItems(data, { isAdmin, canVote }) {
   if (isAdmin && data.voters < 2) {
     items.push({
       key: 'voters', tone: 'warn', icon: UsersThree, to: '/users', cta: 'Manage users',
-      title: `Only ${plural(data.voters, 'active person', 'active people')} can vote`,
+      title: `Only ${plural(data.voters, 'active person', 'active people')} can make decisions`,
       detail: 'Every change needs two different people, so nothing can be approved until there are at least two.',
     });
   }
