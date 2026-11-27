@@ -37,6 +37,9 @@ export function useAuth() {
     username: data?.username ?? null,
     fullName: data?.full_name || data?.username || null,
     role,
+    // A temporary password: the server refuses everything until the person chooses their own.
+    mustChangePassword: Boolean(data?.must_change_password),
+    initialSetup: Boolean(data?.initial_setup),
     isAdmin: role === 'admin',
     canVote: role === 'admin' || role === 'reviewer',
   };

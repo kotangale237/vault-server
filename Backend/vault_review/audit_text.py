@@ -18,7 +18,7 @@ CATEGORIES = {
     'uploads': ('sync_batch_', 'baseline_seed_', 'batch_', 'baseline_exported'),
     'review': ('diff_record',),
     'integrity': ('integrity_',),
-    'users': ('user_', 'password_changed'),
+    'users': ('user_', 'password_changed', 'initial_', 'admin_password_reset'),
     'settings': ('tier_', 'tracked_table'),
 }
 
@@ -26,6 +26,7 @@ CATEGORIES = {
 ALERT_ACTIONS = {
     'integrity_check_tampered', 'integrity_check_error', 'batch_held_for_confirmation',
     'diff_record_vote_rejected_breach', 'diff_record_rejected_breach', 'batch_withdrawn',
+    'admin_password_reset_by_command',
 }
 
 
@@ -114,7 +115,17 @@ def describe(entry):
         'user_created': lambda: f'created the account {d.get("username")} ({d.get("role")})',
         'user_updated': lambda: _user_update(d),
         'user_password_reset': lambda: f'reset the password for {d.get("username")}',
-        'password_changed': lambda: 'changed their own password',
+        'password_changed': lambda: 'chose a new password' if d.get('was_required') else 'changed their own password',
+        'user_renamed': lambda: f'renamed the account {d.get("from")} to {d.get("to")}',
+        'initial_admin_created': lambda: f'created the starting admin account ({d.get("username")})',
+        'initial_setup_completed': lambda: (
+            f'completed first-time setup as {d.get("full_name")}'
+            + (f' (username {d.get("username_from")} changed to {d.get("username_to")})' if d.get('username_from') != d.get('username_to') else '')
+        ),
+        'admin_password_reset_by_command': lambda: (
+            f'reset the password of {d.get("username")} to the starting password (run from the server)'
+            + (' and switched the account back on' if d.get('reactivated') else '')
+        ),
         'tier_created': lambda: f'created the tier "{d.get("name")}"',
         'tier_updated': lambda: f'changed the tier "{d.get("name")}"',
         'tier_deleted': lambda: f'deleted the tier "{d.get("name")}"',

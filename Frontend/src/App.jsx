@@ -15,11 +15,13 @@ const KnownDifferences = lazy(() => import('./pages/KnownDifferences'));
 const Integrity = lazy(() => import('./pages/Integrity'));
 const AuditLog = lazy(() => import('./pages/AuditLog'));
 const Users = lazy(() => import('./pages/Users'));
+const SetPassword = lazy(() => import('./pages/SetPassword'));
 
 function RequireAuth({ children }) {
-  const { loading, authenticated } = useAuth();
+  const { loading, authenticated, mustChangePassword } = useAuth();
   if (loading) return null;
   if (!authenticated) return <Navigate to="/login" replace />;
+  if (mustChangePassword) return <Navigate to="/set-password" replace />;
   return children;
 }
 
@@ -28,6 +30,7 @@ export default function App() {
     <Suspense fallback={null}>
       <Routes>
         <Route path="/login" element={<Login />} />
+        <Route path="/set-password" element={<SetPassword />} />
         <Route
           element={(
             <RequireAuth>

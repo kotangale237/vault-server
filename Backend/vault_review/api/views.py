@@ -2,6 +2,7 @@ import logging
 from datetime import date
 
 from django.contrib.auth import get_user_model, password_validation
+from django.contrib.auth.validators import UnicodeUsernameValidator
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import connection, transaction
 from django.db.models import Count, Q, TextField
@@ -795,6 +796,7 @@ class UserViewSet(viewsets.ModelViewSet):
     def perform_update(self, serializer):
         before_role = role_of(serializer.instance)
         before_active = serializer.instance.is_active
+        before_username = serializer.instance.username
         resetting_password = bool(serializer.validated_data.get('password'))
         user = serializer.save()
         details = {'username': user.username}
@@ -803,8 +805,13 @@ class UserViewSet(viewsets.ModelViewSet):
         if user.is_active != before_active:
             details['is_active'] = user.is_active
         AuditLogEntry.objects.create(actor=self.request.user, action='user_updated', details=details)
-        if resetting_password or not user.is_active:
-            # Sign them out everywhere: old sessions must not outlive a reset or a deactivation.
+        renamed = user.username != before_username
+        if renamed:
+            AuditLogEntry.objects.create(
+                actor=self.request.user, action='user_renamed', details={'from': before_username, 'to': user.username},
+            )
+        if resetting_password or renamed or not user.is_active:
+            # Sign them out everywhere: old sessions must not outlive a reset, a rename or a deactivation.
             Token.objects.filter(user=user).delete()
             if resetting_password:
                 AuditLogEntry.objects.create(
@@ -815,20 +822,61 @@ class UserViewSet(viewsets.ModelViewSet):
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def change_password(request):
-    """Anyone may change their own password, whatever their role."""
+    """Anyone may change their own password, whatever their role. This also works while a
+    password is still temporary, which is the one thing such an account is allowed to do.
+
+    The starting admin of a fresh install (profile.initial_setup) additionally chooses their
+    own full name and username in the same step."""
+    user = request.user
+    profile = getattr(user, 'profile', None)
     old_password = request.data.get('old_password', '')
     new_password = request.data.get('new_password', '')
-    if not request.user.check_password(old_password):
+    if not user.check_password(old_password):
         return Response({'error': 'Current password is incorrect.'}, status=400)
+    if new_password == old_password:
+        return Response({'error': 'Choose a password that is different from the current one.'}, status=400)
+
+    first_setup = bool(profile and profile.initial_setup)
+    username_before = user.username
+    if first_setup:
+        full_name = str(request.data.get('full_name') or '').strip()
+        new_username = str(request.data.get('username') or '').strip()
+        if not full_name:
+            return Response({'error': 'Please enter your full name.'}, status=400)
+        if not new_username:
+            return Response({'error': 'Please choose a username.'}, status=400)
+        try:
+            UnicodeUsernameValidator()(new_username)
+        except DjangoValidationError as exc:
+            return Response({'error': ' '.join(exc.messages)}, status=400)
+        if get_user_model().objects.filter(username__iexact=new_username).exclude(pk=user.pk).exists():
+            return Response({'error': 'That username is already taken.'}, status=400)
+        user.username = new_username  # in memory first, so the password check can compare against it
+
     try:
-        password_validation.validate_password(new_password, request.user)
+        password_validation.validate_password(new_password, user)
     except DjangoValidationError as exc:
         return Response({'error': ' '.join(exc.messages)}, status=400)
-    request.user.set_password(new_password)
-    request.user.save()
-    Token.objects.filter(user=request.user).delete()
-    token = Token.objects.create(user=request.user)
-    AuditLogEntry.objects.create(actor=request.user, action='password_changed', details={})
+
+    was_required = bool(profile and profile.must_change_password)
+    with transaction.atomic():
+        user.set_password(new_password)
+        user.save()
+        if profile is not None:
+            if first_setup:
+                profile.full_name = full_name
+            profile.must_change_password = False
+            profile.initial_setup = False
+            profile.save()
+        Token.objects.filter(user=user).delete()
+        token = Token.objects.create(user=user)
+        details = {'was_required': True} if was_required else {}
+        AuditLogEntry.objects.create(actor=user, action='password_changed', details=details)
+        if first_setup:
+            AuditLogEntry.objects.create(
+                actor=user, action='initial_setup_completed',
+                details={'full_name': full_name, 'username_from': username_before, 'username_to': user.username},
+            )
     return Response({'token': token.key})
 
 
@@ -843,6 +891,8 @@ def whoami(request):
         'username': request.user.username,
         'full_name': profile.full_name if profile else '',
         'role': role_of(request.user),
+        'must_change_password': bool(profile and profile.must_change_password),
+        'initial_setup': bool(profile and profile.initial_setup),
         'is_staff': request.user.is_staff,
         'is_superuser': request.user.is_superuser,
     })

@@ -140,6 +140,7 @@ class UserSerializer(serializers.ModelSerializer):
         profile = getattr(instance, 'profile', None)
         data['full_name'] = profile.full_name if profile else ''
         data['role'] = role_of(instance) if instance.is_active else (profile.role if profile else None)
+        data['must_change_password'] = bool(profile and profile.must_change_password)
         return data
 
     def validate_password(self, value):
@@ -147,6 +148,16 @@ class UserSerializer(serializers.ModelSerializer):
             password_validation.validate_password(value, user=self.instance)
         except DjangoValidationError as exc:
             raise serializers.ValidationError(list(exc.messages))
+        return value
+
+    def validate_username(self, value):
+        value = value.strip()
+        # Names that differ only in capitals would look like the same person in the audit log.
+        clash = get_user_model().objects.filter(username__iexact=value)
+        if self.instance is not None:
+            clash = clash.exclude(pk=self.instance.pk)
+        if clash.exists():
+            raise serializers.ValidationError('That username is already taken (usernames are not case-sensitive).')
         return value
 
     def validate(self, attrs):
@@ -179,7 +190,8 @@ class UserSerializer(serializers.ModelSerializer):
         user = get_user_model()(**validated_data)
         user.set_password(password)
         user.save()
-        UserProfile.objects.create(user=user, full_name=full_name, role=role)
+        # The admin chose this password, so it is only temporary: the person picks their own at first sign-in.
+        UserProfile.objects.create(user=user, full_name=full_name, role=role, must_change_password=True)
         return user
 
     @transaction.atomic
@@ -192,7 +204,9 @@ class UserSerializer(serializers.ModelSerializer):
         if password:
             instance.set_password(password)
         instance.save()
-        if full_name is not None or role is not None:
+        request = self.context.get('request')
+        temporary = bool(password) and not (request and request.user.pk == instance.pk)
+        if full_name is not None or role is not None or temporary:
             # Edit the profile object already attached to `instance` (not a fresh
             # copy), otherwise the response would show its stale cached values.
             profile = getattr(instance, 'profile', None) or UserProfile(
@@ -202,5 +216,7 @@ class UserSerializer(serializers.ModelSerializer):
                 profile.full_name = full_name
             if role is not None:
                 profile.role = role
+            if temporary:
+                profile.must_change_password = True  # an admin knows this password, so it must be replaced
             profile.save()
         return instance

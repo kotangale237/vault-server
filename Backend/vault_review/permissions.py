@@ -12,7 +12,8 @@ Each API view declares its rules with three attributes, read by RolePermission:
     write_roles   roles allowed on every other request
     action_roles  {action name: roles} overrides for specific actions
 
-A user with no profile, other than a superuser (treated as admin so a fresh
+A user whose password is still a temporary one is refused everywhere except the screens for
+choosing a new one. A user with no profile, other than a superuser (treated as admin so a fresh
 `createsuperuser` can always get in and create the first accounts), has no
 access. Failing closed matters here: a forgotten profile must never mean
 "full access".
@@ -45,6 +46,12 @@ class RolePermission(BasePermission):
     def has_permission(self, request, view):
         role = role_of(request.user)
         if role is None:
+            return False
+        profile = getattr(request.user, 'profile', None)
+        if profile is not None and profile.must_change_password:
+            # Temporary password: nothing else works until the person has chosen their own.
+            # (whoami and change-password don't use this class, so they stay reachable.)
+            self.message = 'You must choose a new password before you can continue.'
             return False
         action_roles = getattr(view, 'action_roles', {})
         action = getattr(view, 'action', None)

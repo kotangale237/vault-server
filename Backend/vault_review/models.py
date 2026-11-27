@@ -336,6 +336,15 @@ class UserProfile(models.Model):
     user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='profile')
     full_name = models.CharField(max_length=200)
     role = models.CharField(max_length=20, choices=ROLE_CHOICES)
+    must_change_password = models.BooleanField(
+        default=False,
+        help_text='The password is a temporary one (new account, admin reset, or the starting admin). Until the person '
+                  'chooses their own, the server refuses everything except choosing it.',
+    )
+    initial_setup = models.BooleanField(
+        default=False,
+        help_text='The starting admin of a fresh install, who also chooses their own full name and username.',
+    )
 
     def __str__(self):
         return f'{self.full_name} ({self.role})'

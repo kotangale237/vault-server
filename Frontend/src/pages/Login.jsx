@@ -1,11 +1,11 @@
-import { Alert, Box, Button, Paper, PasswordInput, Stack, Text, TextInput, Title } from '@mantine/core';
+import { Alert, Button, PasswordInput, Stack, Text, TextInput, Title } from '@mantine/core';
 import { useState } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
 
 import { login, useAuth } from '../api/auth';
 import { SIGNED_OUT_FLAG, host } from '../api/client';
 import { errorMessage } from '../api/errors';
-import BrandHeader from '../components/BrandHeader';
+import AuthShell from '../components/AuthShell';
 import usePageTitle from '../ui/usePageTitle';
 
 // Say what actually went wrong. A wrong password, a server that is down and a
@@ -68,46 +68,31 @@ export default function Login() {
   };
 
   return (
-    <Box mih="100vh" bg="gray.0" style={{ display: 'flex', flexDirection: 'column' }}>
-      <Box component="header" h={66} bg="white" style={{ borderBottom: '1px solid var(--mantine-color-gray-3)', flexShrink: 0 }}>
-        <BrandHeader />
-      </Box>
-
-      {/* The empty space above and below is shared 3 : 7, so the form sits a little above the true
-          centre (where the eye expects it) on any screen height, without ever crowding the top bar. */}
-      <Stack component="main" align="center" justify="flex-start" gap="md" p="md" style={{ flex: 1 }}>
-        <Box style={{ flex: 3 }} />
-        <Text size="md" fw={500} c="gray.8" ta="center">Independent verification of Fusion&apos;s critical records</Text>
-
-        <Paper withBorder shadow="sm" p="xl" w="100%" maw={400}>
-          <Title order={3} mb="md">Sign in</Title>
-          <form onSubmit={handleSubmit}>
-            <Stack>
-              {signedOut && !problem && (
-                <Alert color="blue" title="You were signed out" role="status">
-                  Your session ended. Please sign in again.
-                </Alert>
-              )}
-              {problem && <Alert color="red" title={problem.title} role="alert">{problem.text}</Alert>}
-              <TextInput
-                label="Username" value={username} onChange={(e) => setUsername(e.currentTarget.value)}
-                autoComplete="username" required autoFocus
-              />
-              <PasswordInput
-                label="Password" value={password} onChange={(e) => setPassword(e.currentTarget.value)}
-                autoComplete="current-password" required
-              />
-              <Button type="submit" loading={submitting}>Sign in</Button>
-              <Text size="xs" c="dimmed" ta="center">Forgot your password? Ask an administrator to reset it.</Text>
-            </Stack>
-          </form>
-        </Paper>
-
-        <Text size="xs" c="dimmed" ta="center" maw={400}>
-          Authorised use only. Activity on this system is recorded in an audit log.
-        </Text>
-        <Box style={{ flex: 7 }} />
-      </Stack>
-    </Box>
+    <AuthShell
+      lead="Independent verification of Fusion's critical records"
+      footer="Authorised use only. Activity on this system is recorded in an audit log."
+    >
+      <Title order={3} mb="md">Sign in</Title>
+      <form onSubmit={handleSubmit}>
+        <Stack>
+          {signedOut && !problem && (
+            <Alert color="blue" title="You were signed out" role="status">
+              Your session ended. Please sign in again.
+            </Alert>
+          )}
+          {problem && <Alert color="red" title={problem.title} role="alert">{problem.text}</Alert>}
+          <TextInput
+            label="Username" value={username} onChange={(e) => setUsername(e.currentTarget.value)}
+            autoComplete="username" required autoFocus
+          />
+          <PasswordInput
+            label="Password" value={password} onChange={(e) => setPassword(e.currentTarget.value)}
+            autoComplete="current-password" required
+          />
+          <Button type="submit" loading={submitting}>Sign in</Button>
+          <Text size="xs" c="dimmed" ta="center">Forgot your password? Ask an administrator to reset it.</Text>
+        </Stack>
+      </form>
+    </AuthShell>
   );
 }

@@ -40,7 +40,9 @@ function UserModal({ user, opened, onClose, isSelf }) {
       const body = { full_name: values.full_name, role: values.role };
       if (values.password) body.password = values.password;
       if (creating) return client.post('users/', { ...body, username: values.username });
-      return client.patch(`users/${user.id}/`, { ...body, is_active: values.is_active });
+      const changes = { ...body, is_active: values.is_active };
+      if (values.username.trim() !== user.username) changes.username = values.username.trim();
+      return client.patch(`users/${user.id}/`, changes);
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['users'] });
@@ -51,7 +53,13 @@ function UserModal({ user, opened, onClose, isSelf }) {
   return (
     <Modal opened={opened} onClose={onClose} title={creating ? 'Add user' : `Edit ${user.username}`}>
       <form onSubmit={form.onSubmit((values) => save.mutate(values))}>
-        <TextInput label="Username" mb="sm" required disabled={!creating} {...form.getInputProps('username')} />
+        <TextInput
+          label="Username" mb="sm" required
+          description={creating ? 'What they type to sign in. Letters, digits and . @ + - _ only.'
+            : (isSelf ? 'Changing your own username signs you out; sign in again with the new one.'
+              : 'Changing this signs them out; they sign in again with the new username.')}
+          {...form.getInputProps('username')}
+        />
         <TextInput label="Full name" mb="sm" required {...form.getInputProps('full_name')} />
         <Select
           label="Role"
@@ -63,8 +71,11 @@ function UserModal({ user, opened, onClose, isSelf }) {
           {...form.getInputProps('role')}
         />
         <PasswordInput
-          label={creating ? 'Password' : 'New password'}
-          description={creating ? undefined : 'Leave blank to keep the current password. Setting one signs the user out.'}
+          label={creating ? 'Temporary password' : 'Reset password'}
+          description={creating
+            ? 'They will be asked to choose their own the first time they sign in.'
+            : (isSelf ? 'Leave blank to keep your current password.'
+              : 'Leave blank to keep the current password. A new one is temporary: they are signed out and must choose their own.')}
           mb="sm"
           required={creating}
           autoComplete="new-password"
@@ -141,7 +152,10 @@ export default function Users() {
                     ? <Badge color={ROLE_COLORS[user.role]}>{ROLE_LABELS[user.role]}</Badge>
                     : <Badge color="orange" variant="light">No access</Badge>}
                 </Table.Td>
-                <Table.Td>{user.is_active ? 'Active' : <Text c="dimmed" size="sm">Inactive</Text>}</Table.Td>
+                <Table.Td>
+                  {user.is_active ? 'Active' : <Text c="dimmed" size="sm">Inactive</Text>}
+                  {user.must_change_password && <Badge ml="xs" size="xs" color="orange" variant="light">Temporary password</Badge>}
+                </Table.Td>
                 <Table.Td>{user.last_login ? formatDateTime(user.last_login) : 'Never'}</Table.Td>
                 <Table.Td><Button size="xs" variant="light" onClick={() => openFor(user)}>Edit</Button></Table.Td>
               </Table.Tr>
