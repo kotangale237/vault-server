@@ -36,14 +36,26 @@ function formatBadgeCount(n) {
   return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
 }
 
-function ReviewBadge() {
+// `active` is true while the menu item itself is highlighted (solid blue): a pale-blue badge would
+// vanish into that, so it switches to white with blue text.
+function ReviewBadge({ active }) {
   const { data } = useDiffSummary();
   if (!data) return null;
+  // Darker shades throughout: Mantine's default red and blue give 3.7-3.8:1 contrast for the numbers,
+  // under the 4.5:1 needed to read small text comfortably.
   if (data.disputed > 0) {
-    return <Badge color="red" size="sm">{formatBadgeCount(data.disputed)}</Badge>;
+    return (
+      <Badge color="red.8" variant={active ? 'white' : 'filled'} c={active ? 'red.8' : undefined} size="sm">
+        {formatBadgeCount(data.disputed)}
+      </Badge>
+    );
   }
   if (data.pending > 0) {
-    return <Badge color="blue" variant="light" size="sm">{formatBadgeCount(data.pending)}</Badge>;
+    return (
+      <Badge color="blue" variant={active ? 'white' : 'light'} c="brand.7" size="sm">
+        {formatBadgeCount(data.pending)}
+      </Badge>
+    );
   }
   return null;
 }
@@ -76,7 +88,7 @@ export default function Layout() {
                 key={item.path}
                 label={item.label}
                 leftSection={<Icon size={18} weight={isActive ? 'fill' : 'regular'} />}
-                rightSection={item.badge ? <ReviewBadge /> : null}
+                rightSection={item.badge ? <ReviewBadge active={isActive} /> : null}
                 active={isActive}
                 variant="filled"
                 onClick={() => navigate(item.path)}
