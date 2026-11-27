@@ -8,7 +8,7 @@ import { fileLabel, formatBytes } from './shared';
 
 // A file kept in a column: what it is and how big, a way to look at it, and a way to save it. Only PDFs and
 // pictures get a viewer (the server decides the type from the file's own bytes); everything else is download-only.
-export default function FileValue({ recordId, side, column, info }) {
+export default function FileValue({ url, params, column, info }) {
   const [thumb, setThumb] = useState(null);
   const [viewing, setViewing] = useState(null); // blob URL of what is open in the viewer
   const [busy, setBusy] = useState(false);
@@ -16,8 +16,8 @@ export default function FileValue({ recordId, side, column, info }) {
   const isImage = info.kind === 'image';
   const isPdf = info.kind === 'pdf';
 
-  const fetchFile = (download) => client.get(`diff-records/${recordId}/file/`, {
-    params: { side, column, ...(download ? { download: 1 } : {}) },
+  const fetchFile = (download) => client.get(url, {
+    params: { ...params, ...(download ? { download: 1 } : {}) },
     responseType: 'blob',
   });
 
@@ -36,7 +36,7 @@ export default function FileValue({ recordId, side, column, info }) {
       if (url) window.URL.revokeObjectURL(url);
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [recordId, side, column, isImage, info.sha256]);
+  }, [url, JSON.stringify(params), isImage, info.sha256]);
 
   useEffect(() => () => { if (viewing) window.URL.revokeObjectURL(viewing); }, [viewing]);
 

@@ -8,6 +8,7 @@ import { useEffect, useState } from 'react';
 import { useAuth } from '../../api/auth';
 import client from '../../api/client';
 import { errorMessage } from '../../api/errors';
+import { rowProps } from '../../ui/rowProps';
 import TableSkeleton from '../../ui/TableSkeleton';
 import ReviewModal from './ReviewModal';
 import {
@@ -22,22 +23,6 @@ export function RowStatusBadge({ decisions, isDisputed }) {
   if (!decisions || decisions.length === 0) return null;
   return <Badge color="blue" variant="light">1 of 2 decided ({decisions[0].actor})</Badge>;
 }
-
-// Opens a change from the keyboard as well as the mouse.
-export const rowProps = (open, label) => ({
-  tabIndex: 0,
-  role: 'button',
-  'aria-label': label,
-  style: { cursor: 'pointer' },
-  onClick: open,
-  onKeyDown: (event) => {
-    if (event.target !== event.currentTarget) return;
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      open();
-    }
-  },
-});
 
 // What the list shows depends on the kind of change: whole rows for new and missing ones, but for a
 // conflict the interesting part is which columns changed, so that is shown instead.

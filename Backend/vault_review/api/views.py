@@ -6,9 +6,9 @@ from django.contrib.auth import get_user_model, password_validation
 from django.contrib.auth.validators import UnicodeUsernameValidator
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import connection, transaction
-from django.db.models import Count, Exists, OuterRef, Q, TextField
+from django.db.models import Count, Exists, Max, OuterRef, Q, TextField
 from django.db.models.functions import Cast
-from django.http import FileResponse, HttpResponse
+from django.http import FileResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.dateparse import parse_date
@@ -20,7 +20,7 @@ from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from vault_review import audit_text, binary_files, decision_memory, integrity, pipeline, upload_checks, upload_gate
+from vault_review import audit_text, baseline_browser, binary_files, decision_memory, integrity, pipeline, upload_checks, upload_gate
 from vault_review.permissions import ADMIN_ONLY, VOTERS, role_of
 from vault_review.models import (
     AuditLogEntry, DiffRecord, DiffRecordDecision, DiffSighting, IntegrityCheck, SyncBatch, Tier, TrackedTable,
@@ -703,22 +703,15 @@ class DiffRecordViewSet(viewsets.ReadOnlyModelViewSet):
 
         info = binary_files.describe(data)
         download = request.query_params.get('download') in ('1', 'true')
-        previewable = info['kind'] in ('pdf', 'image')
         key = '_'.join(str(v) for v in (record.natural_key or {}).values())
-        stem = re.sub(r'[^A-Za-z0-9._-]+', '_', f'{record.tracked_table.table_name}-{key}-{column}-{side}')[:120]
-        filename = f"{stem}.{binary_files.EXTENSIONS.get(info['mime'], 'bin')}"
+        stem = f'{record.tracked_table.table_name}-{key}-{column}-{side}'
 
         if download:
             AuditLogEntry.objects.create(
                 actor=request.user, action='diff_record_file_downloaded', batch=record.batch, diff_record=record,
                 details={'column': column, 'side': side, 'size': info['size'], 'sha256': info['sha256']},
             )
-        response = HttpResponse(data, content_type=info['mime'])
-        response['Content-Disposition'] = f'{"inline" if previewable and not download else "attachment"}; filename="{filename}"'
-        response['X-Content-Type-Options'] = 'nosniff'
-        response['Content-Security-Policy'] = "default-src 'none'; sandbox"
-        response['Cache-Control'] = 'private, no-store'
-        return response
+        return binary_files.file_response(data, info, stem, download)
 
     # Voting is open to reviewers as well as admins; auditors only look.
     action_roles = {'resolve': VOTERS, 'bulk_approve_new': VOTERS, 'bulk_decide': VOTERS, 'reopen': VOTERS}
@@ -882,6 +875,107 @@ class IntegrityCheckViewSet(viewsets.ReadOnlyModelViewSet):
         rows = integrity.rebuild_ledger()
         AuditLogEntry.objects.create(actor=request.user, action='integrity_ledger_initialized', details={'rows': rows})
         return Response({'rows': rows}, status=201)
+
+
+class BaselineViewSet(viewsets.ViewSet):
+    """A read-only look at what the baseline holds. Admin only. Opening a table (its first page, or a new
+    search or sort) and opening a row are recorded in the audit log; paging further on is not."""
+
+    read_roles = ADMIN_ONLY
+    write_roles = ADMIN_ONLY
+
+    def _guard(self, call):
+        try:
+            return call()
+        except baseline_browser.TableNotFound:
+            return Response({'error': 'That table or row is not in the baseline.'}, status=404)
+        except (baseline_browser.BadRequest, baseline_browser.TooSlow) as exc:
+            return Response({'error': str(exc)}, status=400)
+
+    @action(detail=False, methods=['get'])
+    def tables(self, request):
+        tables = baseline_browser.list_tables()
+        tracked = {t.table_name: t for t in TrackedTable.objects.select_related('tier')}
+        last_change = {
+            row['tracked_table__table_name']: row['last']
+            for row in DiffRecord.objects.filter(status__in=DECIDED_STATUSES)
+            .values('tracked_table__table_name').annotate(last=Max('resolved_at'))
+        }
+        for table in tables:
+            entry = tracked.get(table['name'])
+            table['display_name'] = (entry.display_name if entry else '') or table['name']
+            table['tier'] = entry.tier.name if entry else None
+            table['last_change'] = last_change.get(table['name'])
+        return Response(tables)
+
+    @action(detail=False, methods=['get'])
+    def rows(self, request):
+        params = request.query_params
+        table = params.get('table', '')
+        try:
+            page, page_size = int(params.get('page', 1)), int(params.get('page_size', 50))
+        except ValueError:
+            return Response({'error': 'page and page_size must be numbers.'}, status=400)
+        search, ordering = (params.get('search') or '').strip(), params.get('ordering', '')
+
+        def fetch():
+            result = baseline_browser.fetch_rows(table, page, page_size, search, ordering)
+            if result['page'] == 1:
+                AuditLogEntry.objects.create(
+                    actor=request.user, action='baseline_table_viewed',
+                    details={'table': table, 'search': search, 'ordering': ordering},
+                )
+            return Response(result)
+        return self._guard(fetch)
+
+    @action(detail=False, methods=['get'])
+    def row(self, request):
+        table, ctid = request.query_params.get('table', ''), request.query_params.get('ctid', '')
+
+        def fetch():
+            result = baseline_browser.fetch_row(table, ctid)
+            values = result['values']
+            key = {c: values.get(c) for c in result['key_columns']}
+            tracked = TrackedTable.objects.filter(table_name=table).first()
+            history = []
+            if tracked and key:
+                records = (
+                    DiffRecord.objects.filter(tracked_table=tracked, natural_key=key, status__in=DECIDED_STATUSES)
+                    .select_related('batch').prefetch_related('decisions__actor').order_by('-resolved_at', '-id')
+                )
+                for record in records:
+                    history.append({
+                        'id': record.id, 'change_type': record.change_type, 'status': record.status,
+                        'resolved_at': record.resolved_at, 'note': record.resolution_note,
+                        'batch_filename': record.batch.source_filename,
+                        'decided_by': [d.actor.username for d in record.decisions.all()],
+                    })
+            AuditLogEntry.objects.create(
+                actor=request.user, action='baseline_row_viewed',
+                details={'table': table, 'key': key or {'location': ctid}},
+            )
+            return Response({
+                'columns': result['columns'], 'key_columns': result['key_columns'], 'values': values, 'history': history,
+            })
+        return self._guard(fetch)
+
+    @action(detail=False, methods=['get'])
+    def file(self, request):
+        """One binary column of one row, for viewing or (with download=1, which is logged) saving."""
+        table, ctid = request.query_params.get('table', ''), request.query_params.get('ctid', '')
+        column = request.query_params.get('column', '')
+        download = request.query_params.get('download') in ('1', 'true')
+
+        def fetch():
+            data = baseline_browser.fetch_file(table, ctid, column)
+            info = binary_files.describe(data)
+            if download:
+                AuditLogEntry.objects.create(
+                    actor=request.user, action='baseline_file_downloaded',
+                    details={'table': table, 'column': column, 'size': info['size'], 'sha256': info['sha256']},
+                )
+            return binary_files.file_response(data, info, f'{table}-{column}', download)
+        return self._guard(fetch)
 
 
 class AuditLogPagination(PageNumberPagination):

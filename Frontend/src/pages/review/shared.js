@@ -71,6 +71,8 @@ export const fileLabel = (info) => FILE_LABELS[info.mime] ?? 'Binary file';
 export function asText(val) {
   if (val === null || val === undefined) return '';
   if (isBinary(val)) return `${fileLabel(val)} · ${formatBytes(val.size)}`;
+  // A very long text cut by the server for a list: the start of it, and how long it really is.
+  if (val && typeof val === 'object' && val.__truncated__) return `${val.preview}... (${val.length} chars total)`;
   if (typeof val === 'object') return JSON.stringify(val);
   return String(val);
 }

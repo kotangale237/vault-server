@@ -17,7 +17,7 @@ DECISION_LABELS = {
 CATEGORIES = {
     'uploads': ('sync_batch_', 'baseline_seed_', 'batch_', 'baseline_exported'),
     'review': ('diff_record',),
-    'integrity': ('integrity_',),
+    'integrity': ('integrity_', 'baseline_table_', 'baseline_row_', 'baseline_file_'),
     'users': ('user_', 'password_changed', 'initial_', 'admin_password_reset'),
     'settings': ('tier_', 'tracked_table'),
 }
@@ -93,6 +93,14 @@ def describe(entry):
         ) if d.get(k)]
         return f'chose {label} for {d.get("handled", 0)} {kind} rows at once'.replace('  ', ' ') + (
             f': {", ".join(parts)}' if parts else '')
+    if action == 'baseline_table_viewed':
+        searched = f' (searched for "{_clip(d.get("search"), 60)}")' if d.get('search') else ''
+        return f'opened the baseline table {d.get("table")}{searched}'
+    if action == 'baseline_row_viewed':
+        key = ', '.join(f'{k} = {v}' for k, v in (d.get('key') or {}).items())
+        return f'viewed a row of the baseline table {d.get("table")}' + (f' ({_clip(key)})' if key else '')
+    if action == 'baseline_file_downloaded':
+        return f'downloaded the file in column {d.get("column")} of the baseline table {d.get("table")} ({str(d.get("sha256", ""))[:8]})'
     if action == 'diff_record_file_downloaded':
         side = 'baseline' if d.get('side') == 'old' else 'uploaded'
         return f'downloaded the {side} file in column {d.get("column")} of {_row(entry)} ({_clip(str(d.get("sha256", ""))[:8], 8)})'

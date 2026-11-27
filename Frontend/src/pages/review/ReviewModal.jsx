@@ -15,7 +15,9 @@ const fixedTable = { tableLayout: 'fixed', width: '100%' };
 
 // One value in the window: a file gets a viewer, anything else is text.
 function Value({ record, side, field, value, ...textProps }) {
-  if (isBinary(value)) return <FileValue recordId={record.id} side={side} column={field} info={value} />;
+  if (isBinary(value)) {
+    return <FileValue url={`diff-records/${record.id}/file/`} params={{ side, column: field }} column={field} info={value} />;
+  }
   return <ValueText value={value} expandable {...textProps} />;
 }
 

@@ -6,8 +6,8 @@ import { useEffect, useState } from 'react';
 
 import client from '../../api/client';
 import { formatDateTime } from '../../ui/format';
+import { rowProps } from '../../ui/rowProps';
 import TableSkeleton from '../../ui/TableSkeleton';
-import { rowProps } from './ChangeSection';
 import ReviewModal from './ReviewModal';
 import { cellStyle, DECISION_LABELS, keyText } from './shared';
 import useRecordNavigator from './useRecordNavigator';

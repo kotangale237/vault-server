@@ -3,7 +3,7 @@ from rest_framework.routers import DefaultRouter
 
 from .login import LoginView
 from .views import (
-    AuditLogEntryViewSet, DiffRecordViewSet, IntegrityCheckViewSet, SyncBatchViewSet, TierViewSet, TrackedTableViewSet,
+    AuditLogEntryViewSet, BaselineViewSet, DiffRecordViewSet, IntegrityCheckViewSet, SyncBatchViewSet, TierViewSet, TrackedTableViewSet,
     UserViewSet, change_password, dashboard, whoami,
 )
 
@@ -15,6 +15,7 @@ router.register('diff-records', DiffRecordViewSet, basename='diff-record')
 router.register('audit-log', AuditLogEntryViewSet, basename='audit-log')
 router.register('integrity', IntegrityCheckViewSet, basename='integrity')
 router.register('users', UserViewSet, basename='user')
+router.register('baseline', BaselineViewSet, basename='baseline')
 
 urlpatterns = [
     path('auth/login/', LoginView.as_view(), name='api-login'),

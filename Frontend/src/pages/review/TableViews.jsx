@@ -3,8 +3,9 @@ import { ArrowLeft } from '@phosphor-icons/react';
 import { useQuery } from '@tanstack/react-query';
 
 import client from '../../api/client';
+import { rowProps } from '../../ui/rowProps';
 import TableSkeleton from '../../ui/TableSkeleton';
-import ChangeSection, { rowProps } from './ChangeSection';
+import ChangeSection from './ChangeSection';
 import HistorySection from './HistorySection';
 import { CHANGE_TYPES } from './shared';
 
