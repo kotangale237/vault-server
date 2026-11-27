@@ -174,6 +174,8 @@ function ReviewModal({ record, opened, onClose, onResolved, currentUsername }) {
       setPendingDecision(null);
       onResolved();
     },
+    // An out-of-date change is withdrawn by the server, so the list must refresh to drop it.
+    onError: () => onResolved(),
   });
 
   if (!record) return null;
@@ -280,6 +282,7 @@ function ChangeSection({ tierName, trackedTableId, changeType, count, onChanged,
       if (result.applied) parts.push(`${result.applied} applied (two people agreed)`);
       if (result.awaiting_second) parts.push(`${result.awaiting_second} waiting for a second person's decision`);
       if (result.disputed) parts.push(`${result.disputed} disputed`);
+      if (result.out_of_date) parts.push(`${result.out_of_date} out of date (the baseline changed since they were found; they were withdrawn)`);
       if (result.failed?.length) parts.push(`${result.failed.length} failed`);
       notifications.show({
         title: 'Approval recorded for new rows',

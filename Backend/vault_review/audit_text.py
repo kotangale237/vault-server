@@ -26,7 +26,7 @@ CATEGORIES = {
 ALERT_ACTIONS = {
     'integrity_check_tampered', 'integrity_check_error', 'batch_held_for_confirmation',
     'diff_record_vote_rejected_breach', 'diff_record_rejected_breach', 'batch_withdrawn',
-    'admin_password_reset_by_command',
+    'admin_password_reset_by_command', 'diff_record_out_of_date',
 }
 
 
@@ -83,6 +83,8 @@ def describe(entry):
             ('disputed', 'disputed'), ('skipped', 'skipped'),
         ) if d.get(k)]
         return 'chose Accept for all new rows' + (f': {", ".join(parts)}' if parts else '')
+    if action == 'diff_record_out_of_date':
+        return f'could not apply {_row(entry)}: the baseline changed after it was reviewed ({_clip(d.get("reason", ""), 100)})'
     if action == 'diff_record_reopened':
         return f'reopened {_row(entry)} (it had been "{DECISION_LABELS.get(d.get("previous_decision"), d.get("previous_decision"))}")'
 
@@ -129,6 +131,7 @@ def describe(entry):
         'tier_created': lambda: f'created the tier "{d.get("name")}"',
         'tier_updated': lambda: f'changed the tier "{d.get("name")}"',
         'tier_deleted': lambda: f'deleted the tier "{d.get("name")}"',
+        'tracked_table_keys_detected': lambda: f'set the row key for {len(d.get("tables", []))} table(s) from the database\'s own keys',
         'tracked_table_created': lambda: f'started tracking {d.get("table_name")} (tier {d.get("tier")})',
         'tracked_table_updated': lambda: f'changed the settings of {d.get("table_name")} (tier {d.get("tier")})',
         'tracked_tables_discovered': lambda: (

@@ -22,6 +22,7 @@ from psycopg2 import sql
 
 from . import decision_memory, dump_formats, integrity
 from .dump_safety import validate_dump_file
+from .json_encoding import ExactJSONEncoder
 from .models import AuditLogEntry, DiffRecord, SyncBatch, TrackedTable
 
 logger = logging.getLogger(__name__)
@@ -280,6 +281,37 @@ def _detect_unique_key(conn, table_name):
         return [row[0] for row in cur.fetchall()]
 
 
+def _detect_primary_key(conn, table_name):
+    """The table's primary key columns, in order, or None.
+
+    Fusion's tables are Django tables: most have only the auto-increment id and no UNIQUE constraint
+    (in the real database, half of them). The id is still a perfectly good identity for comparing one
+    database with itself over time. A row deleted and re-created gets a new id, which shows up as
+    missing + new, as it should."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT a.attname
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) ON true
+            JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+            WHERE c.contype = 'p' AND n.nspname = 'public' AND t.relname = %s
+            ORDER BY k.ord
+            """,
+            (table_name,),
+        )
+        columns = [row[0] for row in cur.fetchall()]
+    return columns or None
+
+
+def detect_row_key(conn, table_name):
+    """What identifies a row: a real UNIQUE constraint if there is one (a business key), otherwise the
+    primary key. None only for a table with neither."""
+    return _detect_unique_key(conn, table_name) or _detect_primary_key(conn, table_name)
+
+
 def discover_tables():
     """Tables in the baseline, with row counts and an auto-detected natural
     key -- all over a single connection instead of one per table, since this
@@ -295,7 +327,7 @@ def discover_tables():
         for name in table_names:
             cur.execute(sql.SQL('SELECT count(*) FROM {}').format(sql.Identifier(name)))
             row_count = cur.fetchone()[0]
-            key = _detect_unique_key(conn, name)
+            key = detect_row_key(conn, name)
             results.append({'table_name': name, 'row_count': row_count, 'natural_key_columns': key or []})
         return results
 
@@ -414,42 +446,138 @@ def _ensure_columns_exist(conn, table_name, columns):
     conn.commit()
 
 
-def _insert_baseline_row(conn, table_name, row):
+class StaleChange(Exception):
+    """The baseline no longer looks the way it did when this difference was reviewed, so applying the
+    decision could overwrite or delete something the reviewers never saw. The message is shown to them."""
+
+
+def _column_types(conn, table_name):
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT column_name, data_type FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = %s", (table_name,),
+        )
+        return dict(cur.fetchall())
+
+
+def _adapt_value(value, data_type):
+    """Turn a value kept as JSON back into something the column accepts.
+
+    A row is stored as plain JSON, which flattens types: objects and lists arrive as dict/list (which the
+    driver would refuse, or turn into a PostgreSQL array), and binary data arrives as a hex string (which
+    would be stored as the *text* of the hex, corrupting it silently)."""
+    if value is None:
+        return None
+    if data_type in ('json', 'jsonb'):
+        return psycopg2.extras.Json(value)
+    if data_type == 'bytea' and isinstance(value, str):
+        try:
+            return bytes.fromhex(value)
+        except ValueError:
+            return value
+    if isinstance(value, dict) or (isinstance(value, list) and data_type != 'ARRAY'):
+        return json.dumps(value)  # a structured value arriving in a plain text column
+    return value
+
+
+def _where(key_columns, key_values, types):
+    """WHERE clause identifying a row by its key. NULL needs IS NULL (= NULL never matches), and the form
+    `col = value` is kept for everything else so the table's index on the key can be used."""
+    parts, params = [], []
+    for column, value in zip(key_columns, key_values):
+        ident = sql.Identifier(column)
+        if value is None:
+            parts.append(sql.SQL('{} IS NULL').format(ident))
+        elif types.get(column) in ('json', 'jsonb'):
+            parts.append(sql.SQL('{}::jsonb = %s::jsonb').format(ident))
+            params.append(psycopg2.extras.Json(value))
+        else:
+            parts.append(sql.SQL('{} = %s').format(ident))
+            params.append(_adapt_value(value, types.get(column)))
+    return sql.SQL(' AND ').join(parts), params
+
+
+def _select_rows(conn, table_name, key_columns, key_values, types):
+    where, params = _where(key_columns, key_values, types)
+    query = sql.SQL('SELECT * FROM {} WHERE {} FOR UPDATE').format(sql.Identifier(table_name), where)
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(query, params)
+        return [dict(r) for r in cur.fetchall()]
+
+
+def _as_stored(row):
+    """A row as it would be kept on a review item: the same JSON trip, so the two can be compared."""
+    return json.loads(json.dumps(row, cls=ExactJSONEncoder))
+
+
+def _present(row, ignored):
+    # An absent column and a NULL one mean the same ("no data here"), as everywhere else.
+    return {k: v for k, v in row.items() if k not in ignored and v is not None}
+
+
+def _matches_reviewed(current_row, reviewed_row, ignored):
+    return _present(_as_stored(current_row), ignored) == _present(reviewed_row, ignored)
+
+
+def _insert_baseline_row(conn, table_name, row, key_columns=(), key_values=()):
     columns = list(row.keys())
     _ensure_columns_exist(conn, table_name, columns)
+    types = _column_types(conn, table_name)
+    if key_columns and _select_rows(conn, table_name, key_columns, key_values, types):
+        conn.rollback()
+        raise StaleChange('A row with this key is now in the baseline already, so it was not added a second time.')
     query = sql.SQL('INSERT INTO {} ({}) VALUES ({}) RETURNING *').format(
         sql.Identifier(table_name),
         sql.SQL(', ').join(map(sql.Identifier, columns)),
         sql.SQL(', ').join([sql.Placeholder()] * len(columns)),
     )
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute(query, [row[c] for c in columns])
+        cur.execute(query, [_adapt_value(row[c], types.get(c)) for c in columns])
         stored = [dict(r) for r in cur.fetchall()]
     conn.commit()
     return [], stored  # (removed rows, added rows) as the database stored them
 
 
-def _update_baseline_row(conn, table_name, key_columns, key_values, new_row):
-    set_columns = list(new_row.keys())
-    _ensure_columns_exist(conn, table_name, set_columns)
+def _update_baseline_row(conn, table_name, key_columns, key_values, new_row, reviewed_old=None, ignored=()):
+    _ensure_columns_exist(conn, table_name, list(new_row.keys()))
+    types = _column_types(conn, table_name)
+    before = _select_rows(conn, table_name, key_columns, key_values, types)
+    if len(before) != 1:
+        conn.rollback()
+        raise StaleChange(
+            'The baseline row is no longer there, so it was not changed.' if not before
+            else 'The key now matches several baseline rows, so nothing was changed.'
+        )
+    if reviewed_old is not None and not _matches_reviewed(before[0], reviewed_old, ignored):
+        conn.rollback()
+        raise StaleChange('The baseline row changed after this difference was found, so it was not overwritten.')
+    set_columns = [c for c in new_row if c not in key_columns]  # the key is what finds the row; it is never rewritten
+    if not set_columns:
+        conn.rollback()
+        return before, before
     set_clause = sql.SQL(', ').join(sql.SQL('{} = %s').format(sql.Identifier(c)) for c in set_columns)
-    where_clause = sql.SQL(' AND ').join(sql.SQL('{} = %s').format(sql.Identifier(c)) for c in key_columns)
-    query = sql.SQL('UPDATE {} SET {} WHERE {} RETURNING *').format(sql.Identifier(table_name), set_clause, where_clause)
-    select = sql.SQL('SELECT * FROM {} WHERE {} FOR UPDATE').format(sql.Identifier(table_name), where_clause)
+    where, where_params = _where(key_columns, key_values, types)
+    query = sql.SQL('UPDATE {} SET {} WHERE {} RETURNING *').format(sql.Identifier(table_name), set_clause, where)
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute(select, list(key_values))
-        before = [dict(r) for r in cur.fetchall()]
-        cur.execute(query, [new_row[c] for c in set_columns] + list(key_values))
+        cur.execute(query, [_adapt_value(new_row[c], types.get(c)) for c in set_columns] + where_params)
         after = [dict(r) for r in cur.fetchall()]
     conn.commit()
     return before, after
 
 
-def _delete_baseline_row(conn, table_name, key_columns, key_values):
-    where_clause = sql.SQL(' AND ').join(sql.SQL('{} = %s').format(sql.Identifier(c)) for c in key_columns)
-    query = sql.SQL('DELETE FROM {} WHERE {} RETURNING *').format(sql.Identifier(table_name), where_clause)
+def _delete_baseline_row(conn, table_name, key_columns, key_values, reviewed_old=None, ignored=()):
+    types = _column_types(conn, table_name)
+    current = _select_rows(conn, table_name, key_columns, key_values, types)
+    if not current:
+        conn.rollback()
+        return [], []  # already gone: what was decided has effectively happened
+    if reviewed_old is not None and not all(_matches_reviewed(row, reviewed_old, ignored) for row in current):
+        conn.rollback()
+        raise StaleChange('The baseline row changed after this difference was found, so it was not removed.')
+    where, params = _where(key_columns, key_values, types)
+    query = sql.SQL('DELETE FROM {} WHERE {} RETURNING *').format(sql.Identifier(table_name), where)
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute(query, list(key_values))
+        cur.execute(query, params)
         deleted = [dict(r) for r in cur.fetchall()]
     conn.commit()
     return deleted, []
@@ -468,9 +596,9 @@ def _diff_table(batch, tracked_table, staging_conn, baseline_conn, staging_db_na
     _ensure_baseline_table(baseline_conn, table_name, staging_db_name)
     ignored_cols = tracked_table.ignored_columns
 
-    key_cols = tracked_table.natural_key_columns
+    key_cols = tracked_table.natural_key_columns or detect_row_key(staging_conn, table_name)
     if not key_cols:
-        # No configured key -- fall back to whole-row identity (every
+        # Neither a configured key nor a unique/primary key in the table -- fall back to whole-row identity (every
         # non-ignored column together) so the table is still diffable
         # rather than silently skipped. Less precise: changing even one
         # field makes a row look like a delete+insert instead of a clean
@@ -550,13 +678,22 @@ def apply_resolution(diff_record, conn=None):
     retaining a missing one is a deliberate no-op (nothing needs to change,
     or the baseline already holds the value being kept).
 
+    The row is found by the exact identity the difference was found under (diff_record.natural_key),
+    not by whatever the table's key settings say today. Before anything is overwritten or deleted the
+    baseline row is checked to still be what the reviewers saw; if not, StaleChange is raised and
+    nothing is written.
+
     Pass an existing connection (see baseline_connection()) when calling
     this in a loop -- e.g. bulk-approving hundreds of new rows -- instead of
     opening one per row."""
     table_name = diff_record.tracked_table.table_name
-    key_columns = diff_record.tracked_table.natural_key_columns
-    ignored_columns = diff_record.tracked_table.ignored_columns
-    key_values = [diff_record.natural_key[c] for c in key_columns]
+    key = diff_record.natural_key or {}
+    key_columns, key_values = list(key.keys()), list(key.values())
+    all_ignored = set(diff_record.tracked_table.ignored_columns)
+    # A column that identifies the row is never left out of what is written, even if it is "ignored" when
+    # comparing: leaving the id out would give the new row a different id than Fusion's, and it would
+    # look new again at every upload.
+    written_ignored = all_ignored - set(key_columns)
 
     owns_connection = conn is None
     if owns_connection:
@@ -564,12 +701,15 @@ def apply_resolution(diff_record, conn=None):
     try:
         changed = None
         if diff_record.change_type == DiffRecord.CHANGE_NEW and diff_record.status == DiffRecord.STATUS_ACCEPTED:
-            changed = _insert_baseline_row(conn, table_name, _without_ignored(diff_record.new_value, ignored_columns))
+            row = _without_ignored(diff_record.new_value, written_ignored)
+            changed = _insert_baseline_row(conn, table_name, row, key_columns, key_values)
         elif diff_record.change_type == DiffRecord.CHANGE_CONFLICT and diff_record.status == DiffRecord.STATUS_ACCEPTED:
-            new_row = _without_ignored(diff_record.new_value, ignored_columns)
-            changed = _update_baseline_row(conn, table_name, key_columns, key_values, new_row)
+            new_row = _without_ignored(diff_record.new_value, written_ignored)
+            changed = _update_baseline_row(
+                conn, table_name, key_columns, key_values, new_row, diff_record.old_value, all_ignored,
+            )
         elif diff_record.change_type == DiffRecord.CHANGE_MISSING and diff_record.status == DiffRecord.STATUS_REMOVED:
-            changed = _delete_baseline_row(conn, table_name, key_columns, key_values)
+            changed = _delete_baseline_row(conn, table_name, key_columns, key_values, diff_record.old_value, all_ignored)
         if changed:
             # Mirror the write into the integrity ledger, so it isn't later
             # mistaken for tampering. See integrity.py.

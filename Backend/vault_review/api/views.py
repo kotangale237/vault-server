@@ -107,6 +107,20 @@ class TrackedTableViewSet(viewsets.ModelViewSet):
         existing_names = set(TrackedTable.objects.values_list('table_name', flat=True))
         discovered = pipeline.discover_tables()
         created = []
+        keyed = []
+        # A table already tracked with no key (added before the primary key was used as a fallback) gets
+        # the key the database itself defines, so its changed rows are recognised as changes to the same row.
+        for entry in discovered:
+            if entry['table_name'] in existing_names and entry['natural_key_columns']:
+                updated = TrackedTable.objects.filter(
+                    table_name=entry['table_name'], natural_key_columns=[],
+                ).update(natural_key_columns=entry['natural_key_columns'])
+                if updated:
+                    keyed.append(entry['table_name'])
+        if keyed:
+            AuditLogEntry.objects.create(
+                actor=request.user, action='tracked_table_keys_detected', details={'tables': keyed},
+            )
         for entry in discovered:
             if entry['table_name'] in existing_names:
                 continue
@@ -468,6 +482,18 @@ def _cast_vote(diff_record, user, decision, note, conn=None):
         diff_record.resolution_note = note
         try:
             pipeline.apply_resolution(diff_record, conn=conn)
+        except pipeline.StaleChange as exc:
+            # The baseline moved on after this was found. Nothing was written. The item is withdrawn
+            # (a fresh upload raises it again if it still applies) rather than left stuck: with two
+            # matching decisions already recorded, nobody could ever apply it.
+            diff_record.status = DiffRecord.STATUS_SUPERSEDED
+            diff_record.resolution_note = str(exc)
+            diff_record.save()
+            AuditLogEntry.objects.create(
+                actor=user, action='diff_record_out_of_date', batch=diff_record.batch, diff_record=diff_record,
+                details={'reason': str(exc)},
+            )
+            return 'out_of_date', str(exc)
         except Exception as exc:  # noqa: BLE001
             return 'error', str(exc)
 
@@ -578,6 +604,11 @@ class DiffRecordViewSet(viewsets.ReadOnlyModelViewSet):
         outcome, error = _cast_vote(diff_record, request.user, decision, note)
         if outcome == 'already_resolved':
             return Response({'error': 'This change has already been resolved.'}, status=409)
+        if outcome == 'out_of_date':
+            return Response({
+                'error': f'This change is out of date. {error} It has been withdrawn; the next upload will '
+                         'raise it again if it still applies.',
+            }, status=409)
         if outcome == 'error':
             return Response({'error': f'Could not apply to baseline: {error}'}, status=500)
 
@@ -639,7 +670,7 @@ class DiffRecordViewSet(viewsets.ReadOnlyModelViewSet):
         if batch_id:
             queryset = queryset.filter(batch_id=batch_id)
 
-        applied, awaiting_second, disputed, skipped, failed = 0, 0, 0, 0, []
+        applied, awaiting_second, disputed, skipped, out_of_date, failed = 0, 0, 0, 0, 0, []
         with pipeline.baseline_connection() as conn:
             for diff_record in queryset:
                 outcome, error = _cast_vote(diff_record, request.user, DiffRecord.STATUS_ACCEPTED, '', conn=conn)
@@ -653,10 +684,12 @@ class DiffRecordViewSet(viewsets.ReadOnlyModelViewSet):
                     disputed += 1
                 elif outcome == 'already_resolved':
                     skipped += 1  # resolved by someone else mid-run
+                elif outcome == 'out_of_date':
+                    out_of_date += 1  # the baseline changed since it was found; withdrawn, not applied
 
         summary = {
             'applied': applied, 'awaiting_second': awaiting_second, 'disputed': disputed,
-            'skipped': skipped, 'failed': failed,
+            'skipped': skipped, 'out_of_date': out_of_date, 'failed': failed,
         }
         AuditLogEntry.objects.create(
             actor=request.user,

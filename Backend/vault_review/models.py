@@ -2,6 +2,8 @@ from django.conf import settings
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import models
 
+from .json_encoding import ExactJSONEncoder
+
 
 class Tier(models.Model):
     """A reviewer-defined priority bucket (e.g. "Critical", "Routine").
@@ -167,14 +169,14 @@ class DiffRecord(models.Model):
                                    "tiers can be renamed/reordered later without rewriting history."
     )
     natural_key = models.JSONField(
-        encoder=DjangoJSONEncoder, help_text='Natural-key column/value pairs identifying this row.'
+        encoder=ExactJSONEncoder, help_text='Natural-key column/value pairs identifying this row.'
     )
     change_type = models.CharField(max_length=20, choices=CHANGE_CHOICES)
     old_value = models.JSONField(
-        encoder=DjangoJSONEncoder, null=True, blank=True, help_text='Row snapshot from the Vault baseline, if any.'
+        encoder=ExactJSONEncoder, null=True, blank=True, help_text='Row snapshot from the Vault baseline, if any.'
     )
     new_value = models.JSONField(
-        encoder=DjangoJSONEncoder, null=True, blank=True, help_text='Row snapshot from the uploaded dump, if any.'
+        encoder=ExactJSONEncoder, null=True, blank=True, help_text='Row snapshot from the uploaded dump, if any.'
     )
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_PENDING)
     resolved_by = models.ForeignKey(
